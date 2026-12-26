@@ -1,0 +1,147 @@
+# Complete Free Security Stack: Trivy + Semgrep + Gitleaks (MIT CLI) -> vexgate
+#
+# Copy into `.github/workflows/security-gate.yml` in any private or public repo.
+# - 100% free for GitHub Organizations (uses MIT gitleaks container, not paid gitleaks-action).
+# - Fails closed if any scanner fails to emit its output file.
+# - Automatically keeps `.vexgate/state.json` synced on `main` so REGRESSED detection works out of the box.
+
+name: Security Regression Gate
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: vexgate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  security-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write # For sticky PR summary comment (optional)
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      # 1. Dependency CVEs + Dockerfile/IaC misconfigurations (Trivy)
+      - name: Run Trivy (deps & IaC)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          format: json
+          output: trivy.json
+          exit-code: "0"
+
+      # 2. Source code security bugs / SAST (pinned Semgrep in isolated venv, telemetry off)
+      - name: Run Semgrep (SAST -> SARIF)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet "semgrep==1.118.0"
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan --config auto --metrics=off --sarif --output semgrep.sarif .
+          test -s semgrep.sarif
+
+      # 3. Hardcoded secrets detection (free MIT Gitleaks container -> repo-relative SARIF)
+      - name: Run Gitleaks (MIT CLI -> SARIF)
+        run: |
+          set -euo pipefail
+          docker run --rm -w /repo \
+            -v "${{ github.workspace }}:/repo:ro" \
+            -v "$RUNNER_TEMP:/out" \
+            ghcr.io/gitleaks/gitleaks:v8.24.2 \
+            detect --source . --no-git --report-format sarif --report-path /out/gitleaks.sarif --exit-code 0
+          cp "$RUNNER_TEMP/gitleaks.sarif" gitleaks.sarif
+          test -s gitleaks.sarif
+
+      # 4. Unified Git-native decision memory, regression gate & sticky PR comment
+      - name: Run vexgate Security Gate
+        uses: systemsinproduction/vexgate@v0.1.0
+        with:
+          scans: |
+            trivy.json
+            semgrep.sarif
+            gitleaks.sarif
+          fail-on: "HIGH"
+          warn-expiring-days: "7"
+          html-report: "vexgate-report.html"
+          post-pr-comment: "true"
+
+      - name: Upload offline zero-egress HTML report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vexgate-report
+          path: vexgate-report.html
+          retention-days: 14
+
+  # Sync `.vexgate/state.json` on pushes to `main` across ALL 3 scanners so resolved findings lock against regression
+  sync-state-on-main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [ security-gate ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run Trivy (main baseline)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          format: json
+          output: trivy.json
+          exit-code: "0"
+
+      - name: Run Semgrep (main baseline)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet "semgrep==1.118.0"
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan --config auto --metrics=off --sarif --output semgrep.sarif .
+          test -s semgrep.sarif
+
+      - name: Run Gitleaks (main baseline)
+        run: |
+          set -euo pipefail
+          docker run --rm -w /repo \
+            -v "${{ github.workspace }}:/repo:ro" \
+            -v "$RUNNER_TEMP:/out" \
+            ghcr.io/gitleaks/gitleaks:v8.24.2 \
+            detect --source . --no-git --report-format sarif --report-path /out/gitleaks.sarif --exit-code 0
+          cp "$RUNNER_TEMP/gitleaks.sarif" gitleaks.sarif
+          test -s gitleaks.sarif
+
+      - name: Update .vexgate/state.json (deterministic no-op if unchanged)
+        uses: systemsinproduction/vexgate@v0.1.0
+        with:
+          scans: |
+            trivy.json
+            semgrep.sarif
+            gitleaks.sarif
+          allow-existing-open: "true"
+          update-state: "true"
+
+      - name: Commit updated .vexgate/state.json if changed or newly created
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain .vexgate/state.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .vexgate/state.json
+            git commit -m "chore(vexgate): update scan baseline state [skip ci]"
+            git push
+          fi

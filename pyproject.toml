@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vexgate"
+version = "0.1.0"
+description = "Git-native decision memory, OpenVEX/CycloneDX VEX generator, and fail-closed regression gate for SARIF, Trivy, Grype, OSV-Scanner, npm audit, and pip-audit scans."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+  { name = "vexgate contributors" }
+]
+keywords = ["security", "sarif", "openvex", "cyclonedx", "vex", "trivy", "grype", "osv-scanner", "semgrep", "ci", "devsecops", "cve"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Quality Assurance",
+  "Typing :: Typed",
+]
+dependencies = [
+  "PyYAML>=6.0.2,<7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0,<10.0",
+]
+
+[project.scripts]
+vexgate = "vexgate.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/systemsinproduction/vexgate"
+Repository = "https://github.com/systemsinproduction/vexgate"
+Issues = "https://github.com/systemsinproduction/vexgate/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vexgate"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
