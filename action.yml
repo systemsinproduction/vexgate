@@ -1,5 +1,5 @@
 name: "vexgate Security Regression Gate"
-description: "Git-native decision memory, OpenVEX/CycloneDX VEX generator, and fail-closed regression gate for SARIF, Trivy, Grype, OSV-Scanner, npm audit, and pip-audit."
+description: "Git-native security decision memory, OpenVEX/CycloneDX VEX generator, and fail-closed regression gate for SARIF/Trivy."
 branding:
   icon: "shield"
   color: "red"
