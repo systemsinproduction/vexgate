@@ -95,6 +95,7 @@ class DecisionStatus(str, Enum):
     ACCEPTED_RISK = "accepted_risk"
     UNDER_INVESTIGATION = "under_investigation"
     FIXED = "fixed"
+    ROTATED = "rotated"        # Secrets only: the credential was revoked, so the leaked value is dead
 
 
 class FindingOutcome(str, Enum):
@@ -109,7 +110,7 @@ class FindingOutcome(str, Enum):
 @dataclass(frozen=True)
 class Finding:
     """Normalized security finding from SARIF, Trivy, Grype, OSV-Scanner, npm audit, or pip-audit."""
-    fingerprint: str
+    fingerprint: str             # Strict identity: what a human decision applies to
     rule_id: str                 # e.g. CVE-2025-1234, GHSA-..., DS-0002, or SAST rule ID
     title: str
     severity: Severity
@@ -123,12 +124,78 @@ class Finding:
     line: int | None = None
     message: str = ""
     help_uri: str = ""
+    artifact: str = ""           # what was scanned when it is not the repo itself, e.g. image "ghcr.io/org/api"
+    aliases: tuple[str, ...] = ()  # other IDs of the same vulnerability, e.g. GHSA-... for a CVE
+    alt_fingerprints: tuple[str, ...] = ()  # fingerprints this finding would have under each alias
+    track_id: str = ""           # same function signature or named resource: recognises edited code in state.json
+    identity: str = ""           # how the fingerprint was derived: package | context | text | value | line | block
+
+    @property
+    def location(self) -> str:
+        """Human-readable place, including the image name so two images never look alike to a reviewer."""
+        return format_location(self.artifact, self.target)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["severity"] = self.severity.value
         d["category"] = self.category.value
+        d["aliases"] = list(self.aliases)
+        d["alt_fingerprints"] = list(self.alt_fingerprints)
+        d["location"] = self.location
         return d
+
+
+def format_location(artifact: str, target: str) -> str:
+    return f"{artifact}: {target}" if artifact else target
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """What one scan file actually looked at.
+
+    A missing finding only counts as fixed when some scan covered it. Without this, a Trivy image
+    scan would mark every Trivy filesystem finding as fixed, and the next one would "regress".
+    """
+    scanner: str
+    artifact: str = ""
+    path_prefix: str = ""                      # "" means the whole artifact
+    categories: tuple[str, ...] | None = None  # None means the scan did not say
+    rules: tuple[str, ...] | None = None       # upper-cased rule IDs that ran, when the tool lists them
+
+    def reaches(self, rec: dict[str, Any]) -> bool:
+        """The scan looked at this place, though not necessarily for this kind of finding."""
+        if rec.get("scanner", "") != self.scanner or (rec.get("artifact") or "") != self.artifact:
+            return False
+        target = str(rec.get("target") or "")
+        return not self.path_prefix or target == self.path_prefix or target.startswith(self.path_prefix + "/")
+
+    def covers(self, rec: dict[str, Any]) -> bool:
+        """The scan would have reported this finding if it were still there."""
+        if not self.reaches(rec):
+            return False
+        if self.categories is not None and rec.get("category", "vuln") not in self.categories:
+            return False
+        return self.rules is None or str(rec.get("rule_id") or "").upper() in self.rules
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scanner": self.scanner,
+            "artifact": self.artifact,
+            "path_prefix": self.path_prefix,
+            "categories": None if self.categories is None else list(self.categories),
+            "rules": None if self.rules is None else list(self.rules),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Coverage":
+        cats, rules = raw.get("categories"), raw.get("rules")
+        return cls(
+            scanner=str(raw.get("scanner") or ""),
+            artifact=str(raw.get("artifact") or ""),
+            path_prefix=str(raw.get("path_prefix") or ""),
+            categories=tuple(str(c) for c in cats) if isinstance(cats, list) else None,
+            rules=tuple(str(r) for r in rules) if isinstance(rules, list) else None,
+        )
 
 
 @dataclass

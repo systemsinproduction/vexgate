@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vexgate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Git-native decision memory, OpenVEX/CycloneDX VEX generator, and fail-closed regression gate for SARIF, Trivy, Grype, OSV-Scanner, npm audit, and pip-audit scans."
 readme = "README.md"
 license = { text = "Apache-2.0" }

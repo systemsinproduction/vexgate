@@ -16,9 +16,11 @@ def _trivy_day1() -> dict[str, Any]:
     return {
         "SchemaVersion": 2,
         "ArtifactName": "api-service:1.0.0",
+        "ArtifactType": "container_image",
         "Results": [
             {
-                "Target": "Dockerfile (debian 12)",
+                "Target": "api-service:1.0.0 (debian 12)",
+                "Class": "os-pkgs",
                 "Vulnerabilities": [
                     {
                         "VulnerabilityID": "CVE-2025-40909",
@@ -34,6 +36,7 @@ def _trivy_day1() -> dict[str, Any]:
             },
             {
                 "Target": "requirements.txt",
+                "Class": "lang-pkgs",
                 "Vulnerabilities": [
                     {
                         "VulnerabilityID": "CVE-2024-35195",
@@ -99,14 +102,23 @@ def _semgrep_day1() -> dict[str, Any]:
     }
 
 
+def _semgrep_day5() -> dict[str, Any]:
+    """Day 5: the SQL injection is fixed. The rule still ran, so vexgate can tell it is really gone."""
+    clean = _semgrep_day1()
+    clean["runs"][0]["results"] = []
+    return clean
+
+
 def _trivy_day5() -> dict[str, Any]:
     """Day 5: openssl upgraded (FIXED!), requests still present (triaged not_affected), urllib3 accepted until Dec 10."""
     return {
         "SchemaVersion": 2,
         "ArtifactName": "api-service:1.1.0",
+        "ArtifactType": "container_image",
         "Results": [
             {
                 "Target": "requirements.txt",
+                "Class": "lang-pkgs",
                 "Vulnerabilities": [
                     {
                         "VulnerabilityID": "CVE-2024-35195",
@@ -137,9 +149,11 @@ def _trivy_day14() -> dict[str, Any]:
     return {
         "SchemaVersion": 2,
         "ArtifactName": "api-service:1.2.0",
+        "ArtifactType": "container_image",
         "Results": [
             {
-                "Target": "Dockerfile (debian 12)",
+                "Target": "api-service:1.2.0 (debian 12)",
+                "Class": "os-pkgs",
                 "Vulnerabilities": [
                     {
                         "VulnerabilityID": "CVE-2025-40909",
@@ -154,6 +168,7 @@ def _trivy_day14() -> dict[str, Any]:
             },
             {
                 "Target": "requirements.txt",
+                "Class": "lang-pkgs",
                 "Vulnerabilities": [
                     {
                         "VulnerabilityID": "CVE-2024-35195",
@@ -194,10 +209,12 @@ def write_demo_scans(scans_dir: Path) -> dict[str, Path]:
         "day1_trivy": scans_dir / "day1_trivy.json",
         "day1_semgrep": scans_dir / "day1_semgrep.sarif",
         "day5_trivy": scans_dir / "day5_trivy.json",
+        "day5_semgrep": scans_dir / "day5_semgrep.sarif",
         "day14_trivy": scans_dir / "day14_trivy.json",
     }
     files["day1_trivy"].write_text(json.dumps(_trivy_day1(), indent=2), encoding="utf-8")
     files["day1_semgrep"].write_text(json.dumps(_semgrep_day1(), indent=2), encoding="utf-8")
     files["day5_trivy"].write_text(json.dumps(_trivy_day5(), indent=2), encoding="utf-8")
+    files["day5_semgrep"].write_text(json.dumps(_semgrep_day5(), indent=2), encoding="utf-8")
     files["day14_trivy"].write_text(json.dumps(_trivy_day14(), indent=2), encoding="utf-8")
     return files

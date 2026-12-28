@@ -24,10 +24,11 @@ from vexgate.models import (
     GateReport,
     OPENVEX_JUSTIFICATIONS,
     Severity,
+    format_location,
 )
 from vexgate.openvex import build_openvex, write_openvex
-from vexgate.parsers import load_scans_with_meta
-from vexgate.store import DecisionStore, _atomic_write_text, parse_iso_date
+from vexgate.parsers import ScanLoad, load_scan_set
+from vexgate.store import DecisionStore, _atomic_write_text, is_legacy_fingerprint, parse_iso_date, usable_records
 from vexgate.ui_assets import render_html
 from vexgate.ui_server import serve_ui
 
@@ -47,13 +48,13 @@ def _print_table(report: GateReport) -> None:
             f = it.finding
             blk = " [BLOCKS CI]" if it.blocking else (" [EXPIRING SOON]" if it.expiring_soon else "")
             pkg = f" ({f.package})" if f.package else ""
-            print(f"  {it.outcome.value:10s} {f.severity.value:8s} {f.rule_id:24s} {f.fingerprint}  {f.target}{pkg}{blk}")
+            print(f"  {it.outcome.value:10s} {f.severity.value:8s} {f.rule_id:24s} {f.fingerprint}  {f.location}{pkg}{blk}")
             if it.note:
                 print(f"             -> {it.note}")
     if report.fixed_items:
         print(f"\nResolved since baseline ({len(report.fixed_items)} — locked against regression):")
         for fx in report.fixed_items:
-            print(f"  FIXED      {fx.get('severity','UNKNOWN'):8s} {fx['rule_id']:24s} {fx['fingerprint']}  {fx['target']}")
+            print(f"  FIXED      {fx.get('severity','UNKNOWN'):8s} {fx['rule_id']:24s} {fx['fingerprint']}  {fx['location']}")
     print()
 
 
@@ -62,6 +63,29 @@ def _resolve_strip_prefixes(store: DecisionStore, cli_prefixes: list[str] | None
     if cli_prefixes:
         return tuple(cli_prefixes)
     return pol.strip_path_prefixes
+
+
+def _load_scans(store: DecisionStore, args: argparse.Namespace) -> ScanLoad:
+    """Load the scan files named on the command line and report anything that weakens matching."""
+    loaded = load_scan_set(
+        args.scans,
+        strip_prefixes=_resolve_strip_prefixes(store, args.strip_prefix),
+        root=store.root,
+        known_aliases=store.alias_map(),
+    )
+    for note in loaded.warnings:
+        print(f"vexgate warning: {note}", file=sys.stderr)
+    return loaded
+
+
+def _warn_legacy(store: DecisionStore, decisions: dict[str, Decision]) -> None:
+    old = sum(is_legacy_fingerprint(k) for k in [*decisions, *(store.load_state().get("findings") or {})])
+    if old:
+        print(
+            f"vexgate warning: ignoring {old} vg1_ entr{'y' if old == 1 else 'ies'} from vexgate 0.1.0, whose fingerprints "
+            "could match more than one finding. Run `vexgate validate` for how to clean up.",
+            file=sys.stderr,
+        )
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -77,15 +101,17 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_baseline(args: argparse.Namespace) -> int:
     store = DecisionStore(args.root)
     store.init()
-    prefixes = _resolve_strip_prefixes(store, args.strip_prefix)
-    findings, detected_scanners = load_scans_with_meta(args.scans, strip_prefixes=prefixes)
+    loaded = _load_scans(store, args)
+    decisions = store.load_decisions(extra_findings=loaded.findings)
+    _warn_legacy(store, decisions)
     store.update_state_from_scan(
-        findings,
-        active_scanners=detected_scanners,
+        loaded.findings,
+        coverage=loaded.coverage,
+        decisions=decisions,
         prune_missing_scanners=args.prune_missing_scanners,
     )
-    store.save_last_scan(findings)
-    print(f"Updated baseline state in {store.state_path} with {len(findings)} active findings.")
+    store.save_last_scan(loaded.findings, loaded.coverage)
+    print(f"Updated baseline state in {store.state_path} with {len(loaded.findings)} active findings.")
     print("Note: .vexgate/decisions.yaml was untouched (rescans never overwrite human decisions).")
     return 0
 
@@ -98,14 +124,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     if warn_days < 0:
         raise ValueError("--warn-expiring-days must be >= 0.")
     as_of = parse_iso_date(args.as_of) if args.as_of else None
-    prefixes = _resolve_strip_prefixes(store, args.strip_prefix)
 
-    findings, detected_scanners = load_scans_with_meta(args.scans, strip_prefixes=prefixes)
+    loaded = _load_scans(store, args)
+    findings = loaded.findings
     if args.save_last_scan:
-        store.save_last_scan(findings)
+        store.save_last_scan(findings, loaded.coverage)
 
     decisions = store.load_decisions(policy=policy, extra_findings=findings, as_of=as_of)
     state = store.load_state()
+    _warn_legacy(store, decisions)
 
     report = evaluate_gate(
         findings,
@@ -115,20 +142,24 @@ def cmd_check(args: argparse.Namespace) -> int:
         allow_existing_open=args.allow_existing_open,
         as_of=as_of,
         warn_expiring_days=warn_days,
-        active_scanners=detected_scanners,
+        coverage=loaded.coverage,
         prune_missing_scanners=args.prune_missing_scanners,
+        block_unknown_severity=policy.block_unknown_severity,
     )
 
     if args.update_state:
         store.update_state_from_scan(
             findings,
-            active_scanners=detected_scanners,
+            coverage=loaded.coverage,
+            decisions=decisions,
             prune_missing_scanners=args.prune_missing_scanners,
         )
 
     if args.html:
         html = render_html(report, interactive=False, repo_label=Path(args.root).resolve().name)
         _atomic_write_text(Path(args.html), html)
+    if args.markdown_out:
+        _atomic_write_text(Path(args.markdown_out), render_markdown(report))
 
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
@@ -144,21 +175,30 @@ def cmd_decide(args: argparse.Namespace) -> int:
     store = DecisionStore(args.root)
     store.init()
     policy = store.load_policy()
-    state = store.load_state().get("findings") or {}
+    fingerprint = args.fingerprint.strip()
+    if is_legacy_fingerprint(fingerprint):
+        raise ValueError(f"{fingerprint} is a vexgate 0.1.0 fingerprint and no longer matches anything. Re-run `vexgate check`.")
     last_by_fp = {f.fingerprint: f for f in store.load_last_scan()}
-    meta = state.get(args.fingerprint) or {}
-    lf = last_by_fp.get(args.fingerprint)
+    meta = usable_records(store.load_state()).get(fingerprint) or {}
+    lf = last_by_fp.get(fingerprint)
+    if not lf and not meta and not (args.rule_id and args.target):
+        raise ValueError(
+            f"{fingerprint} is not in state.json or the last saved scan, so the decision would not say what it is about. "
+            "Run `vexgate check --save-last-scan <scan files>` first, or pass --rule-id and --target."
+        )
 
     status = DecisionStatus(args.status.strip().lower())
     dec = Decision(
-        fingerprint=args.fingerprint.strip(),
+        fingerprint=fingerprint,
         status=status,
         reason=args.reason.strip(),
         rule_id=args.rule_id or (lf.rule_id if lf else meta.get("rule_id", "")),
-        target=args.target or (lf.target if lf else meta.get("target", "")),
+        target=args.target or (
+            lf.location if lf else format_location(str(meta.get("artifact") or ""), str(meta.get("target") or ""))
+        ),
         package=args.package or (lf.package if lf else meta.get("package", "")),
         category=lf.category.value if lf else meta.get("category", ""),
-        justification=args.justification or ("vulnerable_code_not_in_execute_path" if status == DecisionStatus.NOT_AFFECTED else ""),
+        justification=args.justification or "",
         expires_on=args.expires,
         owner=args.owner or "",
         allow_regression=bool(args.allow_regression),
@@ -214,6 +254,7 @@ def cmd_export_vex(args: argparse.Namespace) -> int:
     state = store.load_state()
     last_scan = store.load_last_scan()
     fmt = args.format.strip().lower()
+    notes: list[str] = []
 
     if fmt == "cyclonedx":
         doc = build_cyclonedx_vex(
@@ -224,6 +265,8 @@ def cmd_export_vex(args: argparse.Namespace) -> int:
             doc_id=args.doc_id,
             include_all=args.include_all,
             last_scan=last_scan,
+            scope=args.scope,
+            notes=notes,
         )
         if args.output:
             p = write_cyclonedx_vex(doc, args.output)
@@ -239,12 +282,21 @@ def cmd_export_vex(args: argparse.Namespace) -> int:
             doc_id=args.doc_id,
             include_all=args.include_all,
             last_scan=last_scan,
+            scope=args.scope,
+            notes=notes,
         )
         if args.output:
             p = write_openvex(doc, args.output)
             print(f"Wrote OpenVEX v0.2.0 ({len(doc['statements'])} statements) -> {p}")
         else:
             print(json.dumps(doc, indent=2))
+    if not (doc.get("statements") or doc.get("vulnerabilities")):
+        if fmt == "cyclonedx":
+            notes.append("the CycloneDX VEX export contains no vulnerabilities yet. There is nothing to attest yet.")
+        else:
+            notes.append("the export contains no statements, and OpenVEX requires at least one. There is nothing to attest yet.")
+    for note in notes:
+        print(f"vexgate warning: {note}", file=sys.stderr)
     return 0
 
 
@@ -306,12 +358,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     if warn_days < 0:
         raise ValueError("--warn-expiring-days must be >= 0.")
     as_of = parse_iso_date(args.as_of) if args.as_of else None
-    prefixes = _resolve_strip_prefixes(store, args.strip_prefix)
     if args.scans:
-        findings, detected_scanners = load_scans_with_meta(args.scans, strip_prefixes=prefixes)
+        loaded = _load_scans(store, args)
+        findings, coverage = loaded.findings, loaded.coverage
     else:
-        findings = store.load_last_scan()
-        detected_scanners = {f.scanner for f in findings}
+        findings, coverage = store.load_last_scan(), store.load_last_coverage()
 
     report = evaluate_gate(
         findings,
@@ -321,7 +372,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         allow_existing_open=args.allow_existing_open,
         as_of=as_of,
         warn_expiring_days=warn_days,
-        active_scanners=detected_scanners,
+        coverage=coverage,
+        block_unknown_severity=policy.block_unknown_severity,
     )
     html = render_html(report, interactive=False, repo_label=Path(args.root).resolve().name)
     out = Path(args.output)
@@ -338,12 +390,12 @@ def cmd_ui(args: argparse.Namespace) -> int:
     warn_days = args.warn_expiring_days if args.warn_expiring_days is not None else policy.warn_expiring_days
     if warn_days < 0:
         raise ValueError("--warn-expiring-days must be >= 0.")
-    prefixes = _resolve_strip_prefixes(store, args.strip_prefix)
     if args.scans:
-        findings, _ = load_scans_with_meta(args.scans, strip_prefixes=prefixes)
-        store.save_last_scan(findings)
+        loaded = _load_scans(store, args)
+        findings, coverage = loaded.findings, loaded.coverage
+        store.save_last_scan(findings, coverage)
     else:
-        findings = store.load_last_scan()
+        findings, coverage = store.load_last_scan(), store.load_last_coverage()
     serve_ui(
         store,
         findings,
@@ -351,6 +403,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         allow_existing_open=args.allow_existing_open,
         as_of=parse_iso_date(args.as_of) if args.as_of else None,
         warn_expiring_days=warn_days,
+        coverage=coverage,
         host=args.host,
         port=args.port,
         allow_remote=args.allow_remote,
@@ -372,8 +425,9 @@ def cmd_demo(args: argparse.Namespace) -> int:
     store.init()
 
     print("=== ACT 1 (Day 1): Initial Trivy + Semgrep baseline ===")
-    f_day1, sc_day1 = load_scans_with_meta([scans["day1_trivy"], scans["day1_semgrep"]])
-    store.update_state_from_scan(f_day1, timestamp="2026-12-01T10:00:00Z", active_scanners=sc_day1)
+    day1 = load_scan_set([scans["day1_trivy"], scans["day1_semgrep"]])
+    f_day1 = day1.findings
+    store.update_state_from_scan(f_day1, timestamp="2026-12-01T10:00:00Z", coverage=day1.coverage)
     by_rule = {f.rule_id: f for f in f_day1}
     print(f"Recorded {len(f_day1)} findings into {store.state_path}")
 
@@ -385,7 +439,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
             fingerprint=req_f.fingerprint,
             status=DecisionStatus.NOT_AFFECTED,
             rule_id=req_f.rule_id,
-            target=req_f.target,
+            target=req_f.location,
             package=req_f.package,
             category=req_f.category.value,
             justification="vulnerable_code_not_in_execute_path",
@@ -400,7 +454,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
             fingerprint=url_f.fingerprint,
             status=DecisionStatus.ACCEPTED_RISK,
             rule_id=url_f.rule_id,
-            target=url_f.target,
+            target=url_f.location,
             package=url_f.package,
             category=url_f.category.value,
             expires_on="2026-12-10",
@@ -410,30 +464,27 @@ def cmd_demo(args: argparse.Namespace) -> int:
         ),
         as_of=date(2026, 12, 5),
     )
-    f_day5, sc_day5 = load_scans_with_meta([scans["day5_trivy"]])
+    day5 = load_scan_set([scans["day5_trivy"], scans["day5_semgrep"]])
     rep5 = evaluate_gate(
-        f_day5,
+        day5.findings,
         store.load_decisions(as_of=date(2026, 12, 5)),
         store.load_state(),
         as_of=date(2026, 12, 5),
-        active_scanners=sc_day5 | {"semgrep"},
+        coverage=day5.coverage,
     )
     _print_table(rep5)
-    store.update_state_from_scan(
-        f_day5,
-        timestamp="2026-12-05T15:00:00Z",
-        active_scanners=sc_day5 | {"semgrep"},
-    )
+    store.update_state_from_scan(day5.findings, timestamp="2026-12-05T15:00:00Z", coverage=day5.coverage)
 
     print("=== ACT 3 (Day 14): Base image accidentally reverts OpenSSL + urllib3 acceptance expired + 1 new CVE ===")
-    f_day14, sc_day14 = load_scans_with_meta([scans["day14_trivy"]])
-    store.save_last_scan(f_day14)
+    day14 = load_scan_set([scans["day14_trivy"], scans["day5_semgrep"]])
+    f_day14 = day14.findings
+    store.save_last_scan(f_day14, day14.coverage)
     rep14 = evaluate_gate(
         f_day14,
         store.load_decisions(as_of=date(2026, 12, 14)),
         store.load_state(),
         as_of=date(2026, 12, 14),
-        active_scanners=sc_day14,
+        coverage=day14.coverage,
     )
     _print_table(rep14)
 
@@ -462,13 +513,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.set_defaults(func=cmd_init)
 
     sp_base = sub.add_parser("baseline", help="Record a clean scan into .vexgate/state.json without touching decisions.yaml")
-    sp_base.add_argument("scans", nargs="+", help="One or more supported security scan files")
+    sp_base.add_argument("scans", nargs="+", help="One or more scan files. Use FILE::TARGET to say what was scanned (image name, folder or lockfile)")
     sp_base.add_argument("--strip-prefix", action="append", default=[], help="Strip leading path prefix (e.g. src/)")
     sp_base.add_argument("--prune-missing-scanners", action="store_true", help="Mark findings from scanners not in this run as fixed")
     sp_base.set_defaults(func=cmd_baseline)
 
     sp_chk = sub.add_parser("check", help="Evaluate scans against decision memory & regression gate (exits 1 if blocked)")
-    sp_chk.add_argument("scans", nargs="+", help="One or more supported security scan files")
+    sp_chk.add_argument("scans", nargs="+", help="One or more scan files. Use FILE::TARGET to say what was scanned (image name, folder or lockfile)")
     sp_chk.add_argument("--fail-on", default=None, help="Minimum severity to block on for unreviewed findings (CRITICAL|HIGH|MEDIUM|LOW)")
     sp_chk.add_argument("--allow-existing-open", action="store_true", help="Do not block on pre-existing OPEN findings (still blocks REGRESSED, EXPIRED, NEW)")
     sp_chk.add_argument("--update-state", action="store_true", help="Update .vexgate/state.json after evaluating (use on main branch)")
@@ -477,17 +528,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_chk.add_argument("--warn-expiring-days", type=int, default=None, help="Warn on decisions expiring within N days (default: 7, 0 disables)")
     sp_chk.add_argument("--strip-prefix", action="append", default=[], help="Strip leading path prefix (e.g. src/)")
     sp_chk.add_argument("--markdown", action="store_true", help="Print GitHub PR comment Markdown summary")
+    sp_chk.add_argument("--markdown-out", help="Also write the Markdown summary to this path")
     sp_chk.add_argument("--json", action="store_true", help="Print full GateReport JSON")
     sp_chk.add_argument("--html", help="Also write a standalone offline HTML report to this path")
     sp_chk.add_argument("--as-of", help="Evaluate expiry dates as of YYYY-MM-DD (default: UTC today)")
     sp_chk.set_defaults(func=cmd_check)
 
     sp_dec = sub.add_parser("decide", help="Record a human security decision in .vexgate/decisions.yaml")
-    sp_dec.add_argument("fingerprint", help="Finding fingerprint (e.g. vg1_a1b2c3d4e5f6)")
+    sp_dec.add_argument("fingerprint", help="Finding fingerprint (e.g. vg2_a1b2c3d4e5f60718)")
     sp_dec.add_argument("--status", required=True, choices=[s.value for s in DecisionStatus])
     sp_dec.add_argument("--reason", required=True, help="Human rationale committed to Git")
-    sp_dec.add_argument("--justification", choices=list(OPENVEX_JUSTIFICATIONS), help="OpenVEX justification (for not_affected)")
-    sp_dec.add_argument("--expires", help="Review deadline YYYY-MM-DD (required for accepted_risk AND under_investigation)")
+    sp_dec.add_argument("--justification", choices=list(OPENVEX_JUSTIFICATIONS), help="OpenVEX justification (for not_affected; omitted from VEX exports when not given)")
+    sp_dec.add_argument("--expires", help="Review deadline YYYY-MM-DD (required for accepted_risk, under_investigation, and not_affected on code findings)")
     sp_dec.add_argument("--owner", default="", help="Owner handle or team")
     sp_dec.add_argument("--allow-regression", action="store_true", help="Explicitly allow suppressing a previously fixed finding")
     sp_dec.add_argument("--rule-id", default="")
@@ -512,6 +564,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_vex.add_argument("-o", "--output", help="Output file path (prints to stdout if omitted)")
     sp_vex.add_argument("--author", default="vexgate", help="VEX author string")
     sp_vex.add_argument("--product-id", default=None, help="Product PURL (emits OpenVEX subcomponents when finding has a package PURL)")
+    sp_vex.add_argument("--scope", default=None, help="Only export decisions about this image or folder (e.g. ghcr.io/org/api or web)")
     sp_vex.add_argument("--doc-id", default=None, help="Optional explicit document @id / serialNumber")
     sp_vex.add_argument("--include-all", action="store_true", help="Also include non-CVE SAST/misconfig/secret decisions")
     sp_vex.set_defaults(func=cmd_export_vex)

@@ -35,12 +35,12 @@ from vexgate.ui_server import create_ui_server
 # 1. Fingerprinting, Collision Prevention & Container Image Normalization (P0-3, P0-4, P1-4)
 # =============================================================================
 
-def test_vg1_fingerprint_stability_and_multi_major_version_separation():
+def test_vg2_fingerprint_stability_and_multi_major_version_separation():
     fp1 = make_fingerprint("CVE-2024-35195", "requirements.txt", package="requests", purl="pkg:pypi/requests@2.31.0", installed_version="2.31.0")
     fp2 = make_fingerprint("CVE-2024-35195", "./requirements.txt", package="requests", purl="pkg:pypi/requests@2.31.1", installed_version="2.31.1")
     fp3 = make_fingerprint("CVE-2024-35195", "/requirements.txt", package="requests", purl="", installed_version="2.31.0")
     assert fp1 == fp2 == fp3
-    assert fp1.startswith("vg1_") and len(fp1) == 16
+    assert fp1.startswith("vg2_") and len(fp1) == 20
 
     # Multi-major-version lockfile packages (brace-expansion 1.x vs 5.x) MUST NOT collide!
     fp_v1 = make_fingerprint("CVE-2026-1000", "package-lock.json", package="brace-expansion", installed_version="1.1.15")
@@ -214,8 +214,12 @@ def test_cross_scanner_dedup_pep503_and_expanded_native_parsers(tmp_path: Path):
         }],
     }), encoding="utf-8")
 
-    merged_ab = load_scans([grype_py, trivy_py, osv_py, pip_aud])
-    merged_ba = load_scans([pip_aud, osv_py, trivy_py, grype_py])
+    # pip-audit never says which project it audited, so it has to be named (or sit next to its manifest)
+    with pytest.raises(ValueError, match="do not name the project"):
+        load_scans([pip_aud])
+    pip_spec = f"{pip_aud}::requirements.txt"
+    merged_ab = load_scans([grype_py, trivy_py, osv_py, pip_spec])
+    merged_ba = load_scans([pip_spec, osv_py, trivy_py, grype_py])
     assert len(merged_ab) == 1
     assert merged_ab[0].fingerprint == merged_ba[0].fingerprint
     assert merged_ab[0].package == "python-multipart"
@@ -241,7 +245,7 @@ def test_cross_scanner_dedup_pep503_and_expanded_native_parsers(tmp_path: Path):
             }
         },
     }), encoding="utf-8")
-    npm_findings = detect_and_parse(npm_aud)
+    npm_findings = detect_and_parse(f"{npm_aud}::package-lock.json")
     assert len(npm_findings) == 1
     assert npm_findings[0].rule_id == "GHSA-2464-fhr4-w9xw"
     assert npm_findings[0].severity == Severity.CRITICAL
@@ -323,7 +327,7 @@ def test_read_validation_fails_closed_on_hand_edited_decisions_yaml(tmp_path: Pa
 
     # 1. Missing expires_on on accepted_risk
     store.decisions_path.write_text(
-        "schema_version: 1\ndecisions:\n  - fingerprint: vg1_000000000001\n    status: accepted_risk\n    reason: no expiry\n",
+        "schema_version: 1\ndecisions:\n  - fingerprint: vg2_000000000001\n    status: accepted_risk\n    reason: no expiry\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="expires_on"):
@@ -331,7 +335,7 @@ def test_read_validation_fails_closed_on_hand_edited_decisions_yaml(tmp_path: Pa
 
     # 2. Missing expires_on on under_investigation
     store.decisions_path.write_text(
-        "schema_version: 1\ndecisions:\n  - fingerprint: vg1_000000000001\n    status: under_investigation\n    reason: checking\n",
+        "schema_version: 1\ndecisions:\n  - fingerprint: vg2_000000000001\n    status: under_investigation\n    reason: checking\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="expires_on"):
@@ -340,8 +344,8 @@ def test_read_validation_fails_closed_on_hand_edited_decisions_yaml(tmp_path: Pa
     # 3. Duplicate fingerprints
     store.decisions_path.write_text(
         "schema_version: 1\ndecisions:\n"
-        "  - fingerprint: vg1_000000000001\n    status: not_affected\n    reason: first\n"
-        "  - fingerprint: vg1_000000000001\n    status: not_affected\n    reason: second\n",
+        "  - fingerprint: vg2_000000000001\n    status: not_affected\n    reason: first\n"
+        "  - fingerprint: vg2_000000000001\n    status: not_affected\n    reason: second\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Duplicate fingerprint"):
@@ -356,7 +360,7 @@ def test_read_validation_fails_closed_on_hand_edited_decisions_yaml(tmp_path: Pa
 def test_regressed_cannot_be_silenced_by_stale_pre_fix_decision(tmp_path: Path):
     """P0-2: Day 1 accepted_risk + Day 5 fix + Day 10 comeback MUST report REGRESSED, not SUPPRESSED."""
     f = Finding(
-        fingerprint="vg1_112233445566",
+        fingerprint="vg2_112233445566",
         rule_id="CVE-2025-40909",
         title="OpenSSL TLS bug",
         severity=Severity.CRITICAL,
@@ -424,7 +428,7 @@ def test_policy_config_validate_expiring_soon_and_prune(tmp_path: Path):
         encoding="utf-8",
     )
     f = Finding(
-        fingerprint="vg1_abcdef012345",
+        fingerprint="vg2_abcdef012345",
         rule_id="CVE-2026-5000",
         title="Test CVE",
         severity=Severity.CRITICAL,
@@ -480,12 +484,12 @@ def test_openvex_subcomponents_dedup_cyclonedx_and_attest(tmp_path: Path):
     store = DecisionStore(tmp_path)
     store.init()
     f_vuln = Finding(
-        fingerprint="vg1_111111111111", rule_id="CVE-2026-1111", title="Bug",
+        fingerprint="vg2_111111111111", rule_id="CVE-2026-1111", title="Bug",
         severity=Severity.HIGH, scanner="trivy", target="requirements.txt",
         category=FindingCategory.VULN, package="requests", purl="pkg:pypi/requests@2.31.0",
     )
     f_sast = Finding(
-        fingerprint="vg1_222222222222", rule_id="python.sqli", title="SQLi",
+        fingerprint="vg2_222222222222", rule_id="python.sqli", title="SQLi",
         severity=Severity.HIGH, scanner="semgrep", target="app.py",
         category=FindingCategory.SAST,
     )
@@ -498,7 +502,7 @@ def test_openvex_subcomponents_dedup_cyclonedx_and_attest(tmp_path: Path):
     store.upsert_decision(Decision(
         fingerprint=f_sast.fingerprint, status=DecisionStatus.NOT_AFFECTED,
         rule_id=f_sast.rule_id, category="sast", reason="Safe query",
-        decided_at="2026-12-02T10:00:00Z",
+        decided_at="2026-12-02T10:00:00Z", expires_on="2027-06-01",
     ))
 
     # OpenVEX filters out non-vuln SAST by default, emits subcomponents + action_statement_timestamp
@@ -547,7 +551,7 @@ def test_cli_check_does_not_write_last_scan_by_default_and_strict_threshold(tmp_
 
 def test_markdown_and_html_xss_and_single_pass_placeholder_safety():
     malicious = Finding(
-        fingerprint="vg1_deadbeef1234",
+        fingerprint="vg2_deadbeef1234",
         rule_id="CVE-2026-0001 | <script>alert(1)</script>\nFAKE_ROW",
         title="Bad </script><img src=x>",
         severity=Severity.CRITICAL,
@@ -644,7 +648,7 @@ def test_ui_server_security_nonce_ipv6_spoof_rejection_bulk_and_concurrency(tmp_
         assert conn.getresponse().status == 200
         conn.close()
         saved = store.load_decisions()[findings[0].fingerprint]
-        assert saved.rule_id == findings[0].rule_id and saved.target == findings[0].target
+        assert saved.rule_id == findings[0].rule_id and saved.target == findings[0].location
 
         # 5. Bulk endpoint saves all atomically (and rejects whole batch if invalid)
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -707,7 +711,7 @@ def test_p0_1_future_decided_at_blocked_for_ttl_and_regressed(tmp_path: Path):
         encoding="utf-8",
     )
     f = Finding(
-        fingerprint="vg1_aabbccddeeff",
+        fingerprint="vg2_aabbccddeeff",
         rule_id="CVE-2026-9999",
         title="Critical flaw",
         severity=Severity.CRITICAL,
@@ -855,7 +859,7 @@ def test_p0_4_strict_yaml_allowlists_types_and_bool_schema_version(tmp_path: Pat
     store.init()
 
     # 1. Root typo `decision:` must fail closed (never silently return {})
-    store.decisions_path.write_text("schema_version: 1\ndecision:\n  - fingerprint: vg1_111111111111\n", encoding="utf-8")
+    store.decisions_path.write_text("schema_version: 1\ndecision:\n  - fingerprint: vg2_111111111111\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Unknown top-level key"):
         store.load_decisions()
     assert main(["--root", str(tmp_path), "validate"]) == 2
@@ -863,7 +867,7 @@ def test_p0_4_strict_yaml_allowlists_types_and_bool_schema_version(tmp_path: Pat
     # 2. Unknown decision item key (`expired_on:`, `allow_regressions:`) fails closed
     store.decisions_path.write_text(
         "schema_version: 1\ndecisions:\n"
-        "  - fingerprint: vg1_111111111111\n    status: not_affected\n    reason: ok\n    allow_regressions: true\n",
+        "  - fingerprint: vg2_111111111111\n    status: not_affected\n    reason: ok\n    allow_regressions: true\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Unknown key"):
@@ -873,7 +877,7 @@ def test_p0_4_strict_yaml_allowlists_types_and_bool_schema_version(tmp_path: Pat
     (store.dir / "config.yaml").write_text("schema_version: 1\nrequire_owner: true\n", encoding="utf-8")
     store.decisions_path.write_text(
         "schema_version: 1\ndecisions:\n"
-        "  - fingerprint: vg1_111111111111\n    status: not_affected\n    reason: ok\n    owner: true\n",
+        "  - fingerprint: vg2_111111111111\n    status: not_affected\n    reason: ok\n    owner: true\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="owner"):
@@ -892,19 +896,19 @@ def test_p0_4_strict_yaml_allowlists_types_and_bool_schema_version(tmp_path: Pat
     (store.dir / "config.yaml").write_text("schema_version: 1\n", encoding="utf-8")
     store.decisions_path.write_text(
         "schema_version: 1\ndecisions:\n"
-        "  - fingerprint: vg1_111111111111\n    status: accepted_risk\n    reason: Valid unquoted date\n"
+        "  - fingerprint: vg2_111111111111\n    status: accepted_risk\n    reason: Valid unquoted date\n"
         "    expires_on: 2026-12-31\n    decided_at: 2026-12-01T10:00:00Z\n",
         encoding="utf-8",
     )
     loaded = store.load_decisions(as_of=date(2026, 12, 15))
-    assert loaded["vg1_111111111111"].expires_on == "2026-12-31"
+    assert loaded["vg2_111111111111"].expires_on == "2026-12-31"
 
 
 def test_p1_5_empty_sarif_runs_does_not_poison_state_json(tmp_path: Path):
     store = DecisionStore(tmp_path)
     store.init()
     f = Finding(
-        fingerprint="vg1_555555555555",
+        fingerprint="vg2_555555555555",
         rule_id="CVE-2026-5555",
         title="Active bug",
         severity=Severity.HIGH,
@@ -981,7 +985,9 @@ def test_p1_7_npm_audit_lockfile_parity_nonlist_via_and_osv_autodetect(tmp_path:
     no_lock_dir.mkdir()
     npm_only = no_lock_dir / "npm_audit.json"
     npm_only.write_text(npm_aud.read_text(encoding="utf-8"), encoding="utf-8")
-    nf_no_lock = detect_and_parse(npm_only)
+    with pytest.raises(ValueError, match="do not name the project"):
+        detect_and_parse(npm_only)
+    nf_no_lock = detect_and_parse(f"{npm_only}::package-lock.json")
     assert len(nf_no_lock) == 1 and nf_no_lock[0].installed_version == ""
 
     # Bandit JSON and Semgrep JSON must NOT be misdetected as OSV-Scanner
@@ -1040,7 +1046,7 @@ def test_p1_9_prune_fails_closed_on_empty_state(tmp_path: Path):
     store = DecisionStore(tmp_path)
     store.init()
     store.upsert_decision(Decision(
-        fingerprint="vg1_999999999999",
+        fingerprint="vg2_999999999999",
         status=DecisionStatus.NOT_AFFECTED,
         reason="Valid decision with empty state.json",
     ))
@@ -1099,7 +1105,7 @@ def test_p2_11_ui_server_strict_types_bulk_cap_and_corrupt_yaml(tmp_path: Path):
         conn.request(
             "POST", "/api/decide/bulk",
             body=json.dumps({
-                "fingerprints": [f"vg1_{i:012x}" for i in range(501)],
+                "fingerprints": [f"vg2_{i:012x}" for i in range(501)],
                 "status": "not_affected",
                 "reason": "Too many items",
             }),
@@ -1142,7 +1148,7 @@ def test_p2_13_and_p2_14_corrupt_state_multi_errors_unknown_sev_ttl_and_expired_
     with pytest.raises(ValueError, match="max_expiry_days"):
         store.upsert_decision(
             Decision(
-                fingerprint="vg1_123412341234",
+                fingerprint="vg2_123412341234",
                 status=DecisionStatus.ACCEPTED_RISK,
                 reason="Unknown severity 60d attempt",
                 expires_on="2027-02-01",
@@ -1154,8 +1160,8 @@ def test_p2_13_and_p2_14_corrupt_state_multi_errors_unknown_sev_ttl_and_expired_
     # 2. validate_workspace collects ALL errors instead of stopping on the first
     store.decisions_path.write_text(
         "schema_version: 1\ndecisions:\n"
-        "  - fingerprint: vg1_000000000001\n    status: accepted_risk\n    reason: missing expiry 1\n"
-        "  - fingerprint: vg1_000000000002\n    status: under_investigation\n    reason: missing expiry 2\n",
+        "  - fingerprint: vg2_000000000001\n    status: accepted_risk\n    reason: missing expiry 1\n"
+        "  - fingerprint: vg2_000000000002\n    status: under_investigation\n    reason: missing expiry 2\n",
         encoding="utf-8",
     )
     res = store.validate_workspace(as_of=date(2026, 12, 1))
@@ -1170,7 +1176,7 @@ def test_p2_13_and_p2_14_corrupt_state_multi_errors_unknown_sev_ttl_and_expired_
     # 4. Expired not_affected decisions excluded from BOTH OpenVEX and CycloneDX exports
     store.state_path.write_text(json.dumps({"schema_version": 1, "updated_at": "", "findings": {}}), encoding="utf-8")
     expired_na = Decision(
-        fingerprint="vg1_aaaaaaaaaaaa",
+        fingerprint="vg2_aaaaaaaaaaaa",
         status=DecisionStatus.NOT_AFFECTED,
         rule_id="CVE-2026-1234",
         category="vuln",
@@ -1179,7 +1185,7 @@ def test_p2_13_and_p2_14_corrupt_state_multi_errors_unknown_sev_ttl_and_expired_
         decided_at="2026-11-01T00:00:00Z",
     )
     active_na = Decision(
-        fingerprint="vg1_bbbbbbbbbbbb",
+        fingerprint="vg2_bbbbbbbbbbbb",
         status=DecisionStatus.NOT_AFFECTED,
         rule_id="CVE-2026-5678",
         category="vuln",
@@ -1202,13 +1208,17 @@ def test_p1_6_and_p2_12_ci_workflow_and_action_invariants():
     wf = (repo_root / "examples" / "workflows" / "complete-free-stack.yml").read_text(encoding="utf-8")
     assert 'strip-prefix: "src/"' not in wf
     assert "-w /repo" in wf and "--source ." in wf
-    assert "git status --porcelain .vexgate/state.json" in wf
     assert "cancel-in-progress: false" in wf
     assert "semgrep==" in wf
     assert "# 0.36.0" not in wf and "# v0.35.0" in wf
     # sync-state-on-main runs all 3 scanners
     sync_block = wf.split("sync-state-on-main:", 1)[1]
     assert "trivy.json" in sync_block and "semgrep.sarif" in sync_block and "gitleaks.sarif" in sync_block
+    # Memory must be saved even while findings are open, and never pushed to a protected main
+    assert "needs:" not in sync_block and 'fail-build: "false"' in sync_block
+    assert "refs/heads/vexgate-state" in sync_block and "git push\n" not in wf
+    # Both jobs drop whatever state.json the checkout contains before loading the trusted copy
+    assert wf.count("rm -f .vexgate/state.json") == 2
 
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     assert "# 0.36.0" not in readme and "# v0.35.0" in readme

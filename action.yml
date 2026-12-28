@@ -6,7 +6,7 @@ branding:
 
 inputs:
   scans:
-    description: "Newline-separated (recommended for paths with spaces) or space-separated paths to security scan files"
+    description: "Newline-separated (recommended for paths with spaces) or space-separated paths to security scan files. Use FILE::TARGET to name the image, folder or lockfile that was scanned"
     required: true
   fail-on:
     description: "Minimum severity to block CI on unreviewed findings (CRITICAL, HIGH, MEDIUM, LOW)"
@@ -20,6 +20,10 @@ inputs:
     description: "Set to 'true' on main branch to update .vexgate/state.json"
     required: false
     default: "false"
+  fail-build:
+    description: "Set to 'false' to report without failing the job on blocking findings (configuration errors still fail). Use when recording state on main"
+    required: false
+    default: "true"
   save-last-scan:
     description: "Set to 'true' to also cache raw scan findings in .vexgate/last_scan.json"
     required: false
@@ -98,6 +102,7 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_ALLOW_EXISTING_OPEN: ${{ inputs.allow-existing-open }}
         INPUT_UPDATE_STATE: ${{ inputs.update-state }}
+        INPUT_FAIL_BUILD: ${{ inputs.fail-build }}
         INPUT_SAVE_LAST_SCAN: ${{ inputs.save-last-scan }}
         INPUT_WARN_EXPIRING_DAYS: ${{ inputs.warn-expiring-days }}
         INPUT_STRIP_PREFIX: ${{ inputs.strip-prefix }}
@@ -114,6 +119,7 @@ runs:
         # Parse INPUT_SCANS safely with globbing disabled:
         # - Multi-line input preserves spaces inside individual file paths.
         # - Single-line input splits on whitespace cleanly.
+        INPUT_SCANS="${INPUT_SCANS%"${INPUT_SCANS##*[![:space:]]}"}" # `scans: |` adds a trailing newline
         SCAN_FILES=()
         set -f
         if [[ "$INPUT_SCANS" == *$'\n'* ]]; then
@@ -157,8 +163,8 @@ runs:
         JSON_OUT="$RUNNER_TEMP/vexgate-report.json"
         MD_OUT="$RUNNER_TEMP/vexgate-summary.md"
 
-        # Single authoritative evaluation producing JSON report + optional HTML + optional state update
-        CHECK_ARGS=("${COMMON_ARGS[@]}" --json)
+        # Single authoritative evaluation producing JSON + Markdown + optional HTML + optional state update
+        CHECK_ARGS=("${COMMON_ARGS[@]}" --json --markdown-out "$MD_OUT")
         if [ "$INPUT_UPDATE_STATE" = "true" ]; then
           CHECK_ARGS+=(--update-state)
         fi
@@ -176,54 +182,19 @@ runs:
           exit 2
         fi
 
-        # Extract Action outputs & render Markdown from the evaluated report JSON
-        "$PYTHON" - "$JSON_OUT" "$MD_OUT" "$GITHUB_OUTPUT" <<'PY'
+        "$PYTHON" - "$JSON_OUT" "$GITHUB_OUTPUT" <<'PY'
         import json, sys
         from pathlib import Path
-        from vexgate.engine import render_markdown
-        from vexgate.models import Decision, DecisionStatus, EvaluatedFinding, Finding, FindingCategory, FindingOutcome, GateReport, Severity
 
         raw = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-        c = raw.get("counts") or {}
-        with open(sys.argv[3], "a", encoding="utf-8") as out:
-            out.write(f"passed={'true' if raw.get('passed') else 'false'}\n")
-            out.write(f"blocking-count={c.get('BLOCKING', 0)}\n")
-            out.write(f"regressed-count={c.get('REGRESSED', 0)}\n")
-            out.write(f"expired-count={c.get('EXPIRED', 0)}\n")
-            out.write(f"new-count={c.get('NEW', 0)}\n")
-            out.write(f"expiring-soon-count={c.get('EXPIRING_SOON', 0)}\n")
-
-        items = []
-        for it in raw.get("items") or []:
-            fd = it["finding"]
-            f = Finding(
-                fingerprint=fd["fingerprint"], rule_id=fd["rule_id"], title=fd["title"],
-                severity=Severity.parse(fd["severity"]), scanner=fd["scanner"], target=fd["target"],
-                category=FindingCategory.parse(fd.get("category")), package=fd.get("package", ""),
-                installed_version=fd.get("installed_version", ""), fixed_version=fd.get("fixed_version", ""),
-                purl=fd.get("purl", ""), line=fd.get("line"), message=fd.get("message", ""),
-                help_uri=fd.get("help_uri", ""),
-            )
-            dd = it.get("decision")
-            dec = Decision(
-                fingerprint=dd["fingerprint"], status=DecisionStatus(dd["status"]), reason=dd.get("reason", ""),
-                rule_id=dd.get("rule_id", ""), target=dd.get("target", ""), package=dd.get("package", ""),
-                category=dd.get("category", ""), justification=dd.get("justification", ""),
-                expires_on=dd.get("expires_on"), owner=dd.get("owner", ""), decided_at=dd.get("decided_at", ""),
-                allow_regression=bool(dd.get("allow_regression", False)),
-            ) if dd else None
-            items.append(EvaluatedFinding(
-                finding=f, outcome=FindingOutcome(it["outcome"]), blocking=bool(it["blocking"]),
-                decision=dec, note=it.get("note", ""),
-                expiring_soon=bool(it.get("expiring_soon", False)),
-                days_remaining=it.get("days_remaining"),
-            ))
-        rep = GateReport(
-            evaluated_at=raw["evaluated_at"], fail_on=Severity.parse(raw["fail_on"]),
-            scanners=raw.get("scanners") or [], items=items, fixed_items=raw.get("fixed_items") or [],
-            warn_expiring_days=int(raw.get("warn_expiring_days", 7)),
-        )
-        Path(sys.argv[2]).write_text(render_markdown(rep), encoding="utf-8")
+        c = raw["counts"]
+        with open(sys.argv[2], "a", encoding="utf-8") as out:
+            out.write(f"passed={'true' if raw['passed'] else 'false'}\n")
+            out.write(f"blocking-count={c['BLOCKING']}\n")
+            out.write(f"regressed-count={c['REGRESSED']}\n")
+            out.write(f"expired-count={c['EXPIRED']}\n")
+            out.write(f"new-count={c['NEW']}\n")
+            out.write(f"expiring-soon-count={c['EXPIRING_SOON']}\n")
         PY
 
         cat "$MD_OUT" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -244,4 +215,8 @@ runs:
           fi
         fi
 
+        if [ "$EXIT_CODE" -eq 1 ] && [ "$INPUT_FAIL_BUILD" = "false" ]; then
+          echo "::notice::vexgate found blocking findings; not failing this job because fail-build is false."
+          exit 0
+        fi
         exit "$EXIT_CODE"

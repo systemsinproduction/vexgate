@@ -11,10 +11,11 @@ from pathlib import Path
 import re
 import tempfile
 
+from vexgate import __version__
 from vexgate.demo_fixtures import write_demo_scans
 from vexgate.engine import evaluate_gate
 from vexgate.models import Decision, DecisionStatus, OPENVEX_JUSTIFICATIONS
-from vexgate.parsers import load_scans_with_meta
+from vexgate.parsers import load_scan_set
 from vexgate.store import DecisionStore
 from vexgate.ui_assets import _safe_json_for_script
 
@@ -26,16 +27,17 @@ def build_demo_payload() -> dict:
         store = DecisionStore(root)
         store.init()
 
-        f_day1, sc1 = load_scans_with_meta([scans["day1_trivy"], scans["day1_semgrep"]])
-        rep1 = evaluate_gate(f_day1, {}, store.load_state(), as_of=date(2026, 12, 1), active_scanners=sc1)
-        store.update_state_from_scan(f_day1, timestamp="2026-12-01T10:00:00Z", active_scanners=sc1)
+        day1 = load_scan_set([scans["day1_trivy"], scans["day1_semgrep"]])
+        f_day1 = day1.findings
+        rep1 = evaluate_gate(f_day1, {}, store.load_state(), as_of=date(2026, 12, 1), coverage=day1.coverage)
+        store.update_state_from_scan(f_day1, timestamp="2026-12-01T10:00:00Z", coverage=day1.coverage)
         by_rule = {f.rule_id: f for f in f_day1}
 
         dec_req = Decision(
             fingerprint=by_rule["CVE-2024-35195"].fingerprint,
             status=DecisionStatus.NOT_AFFECTED,
             rule_id="CVE-2024-35195",
-            target="requirements.txt",
+            target=by_rule["CVE-2024-35195"].location,
             package="requests",
             category="vuln",
             justification="vulnerable_code_not_in_execute_path",
@@ -47,7 +49,7 @@ def build_demo_payload() -> dict:
             fingerprint=by_rule["CVE-2024-37891"].fingerprint,
             status=DecisionStatus.ACCEPTED_RISK,
             rule_id="CVE-2024-37891",
-            target="requirements.txt",
+            target=by_rule["CVE-2024-37891"].location,
             package="urllib3",
             category="vuln",
             expires_on="2026-12-10",
@@ -58,25 +60,27 @@ def build_demo_payload() -> dict:
         store.upsert_decision(dec_req, as_of=date(2026, 12, 5))
         store.upsert_decision(dec_url, as_of=date(2026, 12, 5))
 
-        f_day5, sc5 = load_scans_with_meta([scans["day5_trivy"]])
+        day5 = load_scan_set([scans["day5_trivy"], scans["day5_semgrep"]])
+        f_day5 = day5.findings
         state_before_day5 = store.load_state()
         rep5 = evaluate_gate(
             f_day5,
             store.load_decisions(as_of=date(2026, 12, 5)),
             state_before_day5,
             as_of=date(2026, 12, 5),
-            active_scanners=sc5 | {"semgrep"},
+            coverage=day5.coverage,
         )
-        store.update_state_from_scan(f_day5, timestamp="2026-12-05T15:00:00Z", active_scanners=sc5 | {"semgrep"})
+        store.update_state_from_scan(f_day5, timestamp="2026-12-05T15:00:00Z", coverage=day5.coverage)
 
-        f_day14, sc14 = load_scans_with_meta([scans["day14_trivy"]])
+        day14 = load_scan_set([scans["day14_trivy"], scans["day5_semgrep"]])
+        f_day14 = day14.findings
         state_after_day5 = store.load_state()
         rep14 = evaluate_gate(
             f_day14,
             store.load_decisions(as_of=date(2026, 12, 14)),
             state_after_day5,
             as_of=date(2026, 12, 14),
-            active_scanners=sc14,
+            coverage=day14.coverage,
         )
 
         return {
@@ -110,6 +114,7 @@ def build_demo_payload() -> dict:
                 },
             },
             "justifications": list(OPENVEX_JUSTIFICATIONS),
+            "version": __version__,
         }
 
 
@@ -385,7 +390,7 @@ _DEMO_TEMPLATE = """<!doctype html>
     </div>
 
     <footer>
-      <span>vexgate v0.1.0 · Apache-2.0 · Run locally: <code>pip install vexgate &amp;&amp; vexgate demo</code></span>
+      <span>vexgate v__VERSION__ · Apache-2.0 · Run locally: <code>pip install vexgate &amp;&amp; vexgate demo</code></span>
       <span id="asof-meta"></span>
     </footer>
   </main>
@@ -510,9 +515,10 @@ _DEMO_TEMPLATE = """<!doctype html>
       const seen = new Set();
       const items = [];
       for (const f of act.findings) {
-        seen.add(f.fingerprint);
+        const key = f.track_id || f.fingerprint;
+        seen.add(key);
         const dec = decisionsMap[f.fingerprint] || null;
-        const prev = known[f.fingerprint] || null;
+        const prev = known[key] || null;
         const wasFixed = prev && (prev.status === 'fixed' || prev.status === 'regressed');
         const markedFixed = dec && dec.status === 'fixed';
         if (wasFixed || markedFixed) {
@@ -533,12 +539,12 @@ _DEMO_TEMPLATE = """<!doctype html>
           }
           continue;
         }
-        const blk = (SEV_RANK[f.severity] || 0) >= 3;
+        const blk = (SEV_RANK[f.severity] || 0) >= 3 || f.severity === 'UNKNOWN';
         if (!prev) items.push({ finding: f, outcome: 'NEW', blocking: blk, decision: null, note: blk ? 'New finding — needs a decision.' : 'New finding below HIGH.' });
         else items.push({ finding: f, outcome: 'OPEN', blocking: blk, decision: null, note: 'Still open — needs a decision.' });
       }
       items.sort((a,b) => (OUT_ORD[a.outcome]-OUT_ORD[b.outcome]) || ((b.blocking?1:0)-(a.blocking?1:0)) || ((SEV_RANK[b.finding.severity]||0)-(SEV_RANK[a.finding.severity]||0)));
-      const fixed = Object.values(known).filter(r => r.status === 'active' && !seen.has(r.fingerprint));
+      const fixed = Object.entries(known).filter(([k, r]) => r.status === 'active' && !seen.has(k)).map(([, r]) => r);
       const counts = { REGRESSED:0, EXPIRED:0, NEW:0, OPEN:0, SUPPRESSED:0, FIXED:fixed.length, BLOCKING:0 };
       for (const it of items) { counts[it.outcome]++; if (it.blocking) counts.BLOCKING++; }
       REPORT = { passed: counts.BLOCKING === 0, counts, items, fixed_items: fixed, as_of: today };
@@ -571,7 +577,7 @@ _DEMO_TEMPLATE = """<!doctype html>
           const f = byFp[d.fingerprint] || {};
           const prod = f.purl ? [{ '@id': f.purl }] : [{ '@id': 'pkg:generic/demo-api-service' }];
           const ts = d.decided_at && d.decided_at.includes('T') ? d.decided_at : nowTs;
-          if (d.status === 'not_affected') return { vulnerability: { name: d.rule_id }, products: prod, status: 'not_affected', justification: d.justification || 'vulnerable_code_not_in_execute_path', impact_statement: d.reason, timestamp: ts };
+          if (d.status === 'not_affected') return { vulnerability: { name: d.rule_id }, products: prod, status: 'not_affected', ...(d.justification ? { justification: d.justification } : {}), impact_statement: d.reason, timestamp: ts };
           if (d.status === 'accepted_risk') return { vulnerability: { name: d.rule_id }, products: prod, status: 'affected', action_statement: `Risk accepted (review due ${d.expires_on}): ${d.reason}`, action_statement_timestamp: ts, timestamp: ts };
           return { vulnerability: { name: d.rule_id }, products: prod, status: d.status, status_notes: d.reason, timestamp: ts };
         });
@@ -581,7 +587,7 @@ _DEMO_TEMPLATE = """<!doctype html>
         author: 'security@example.com',
         timestamp: nowTs,
         version: 1,
-        tooling: 'vexgate/0.1.0',
+        tooling: `vexgate/${DATA.version}`,
         statements: stmts,
       };
     }
@@ -606,7 +612,7 @@ _DEMO_TEMPLATE = """<!doctype html>
       for (const it of items) {
         const s = it.finding.severity;
         if (s in sevCounts) sevCounts[s]++;
-        const k = it.finding.package || it.finding.target || 'unknown';
+        const k = it.finding.package || it.finding.location || 'unknown';
         pkgMap.set(k, (pkgMap.get(k) || 0) + 1);
       }
       const topPkgs = [...pkgMap.entries()].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0]));
@@ -650,8 +656,8 @@ _DEMO_TEMPLATE = """<!doctype html>
       if (activeTab === 'BLOCKING') rows = rows.filter(x => x.blocking);
       else if (activeTab !== 'ALL') rows = rows.filter(x => x.outcome === activeTab);
       if (activeSeverity) rows = rows.filter(x => x.finding.severity === activeSeverity);
-      if (activePackage) rows = rows.filter(x => (x.finding.package || x.finding.target || 'unknown') === activePackage);
-      if (q) rows = rows.filter(x => `${x.finding.rule_id} ${x.finding.title} ${x.finding.target} ${x.finding.package} ${x.finding.fingerprint} ${x.outcome} ${x.note}`.toLowerCase().includes(q));
+      if (activePackage) rows = rows.filter(x => (x.finding.package || x.finding.location || 'unknown') === activePackage);
+      if (q) rows = rows.filter(x => `${x.finding.rule_id} ${x.finding.title} ${x.finding.location} ${x.finding.package} ${x.finding.fingerprint} ${x.outcome} ${x.note}`.toLowerCase().includes(q));
       if (!rows.length) {
         document.getElementById('rows').innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:22px;font-family:var(--mono);font-size:12px">No findings match this filter.</td></tr>`;
         document.getElementById('cards').innerHTML = `<div class="fcard" style="text-align:center;color:var(--muted);font-family:var(--mono);font-size:12px">No findings match this filter.</div>`;
@@ -664,7 +670,7 @@ _DEMO_TEMPLATE = """<!doctype html>
           <td><span class="pill ${it.outcome.toLowerCase()}">${it.outcome}</span>${it.blocking?'<div class="fp" style="color:var(--accent);margin-top:3px">blocks CI</div>':''}</td>
           <td><span class="pill ${f.severity.toLowerCase()}">${f.severity}</span><div class="fp" style="margin-top:3px">${esc(f.scanner)}</div></td>
           <td>${renderRuleBadge(f.rule_id, f.help_uri, f.category)}<div class="note">${esc(f.title)}</div><div class="fp">${esc(f.fingerprint)}</div></td>
-          <td><code>${esc(f.target)}</code>${pkg}</td>
+          <td><code>${esc(f.location)}</code>${pkg}</td>
           <td><div>${esc(it.note)}</div></td>
           <td><button type="button" class="btn ghost sm" data-decide-fp="${esc(f.fingerprint)}">${it.decision?'Edit decision':'Decide'}</button></td>
         </tr>`;
@@ -675,23 +681,27 @@ _DEMO_TEMPLATE = """<!doctype html>
         return `<div class="fcard ${cls}">
           <div class="fcard-top"><div class="fcard-badges"><span class="pill ${it.outcome.toLowerCase()}">${it.outcome}</span><span class="pill ${f.severity.toLowerCase()}">${f.severity}</span><span class="fp">${esc(f.scanner)}</span></div><button type="button" class="btn ghost sm" data-decide-fp="${esc(f.fingerprint)}">${it.decision?'Edit decision':'Decide'}</button></div>
           <div class="fcard-rule">${renderRuleBadge(f.rule_id, f.help_uri, f.category)}</div><div class="note">${esc(f.title)}</div>
-          <div class="fcard-meta"><code>${esc(f.target)}</code>${f.package?` · pkg <code>${esc(f.package)}</code>`:''}</div>
+          <div class="fcard-meta"><code>${esc(f.location)}</code>${f.package?` · pkg <code>${esc(f.package)}</code>`:''}</div>
           <div class="fcard-note">${esc(it.note)}</div>
         </div>`;
       }).join('');
     }
 
+    // Same rule as the CLI: approving code needs a deadline, because other files can make it unsafe.
+    function needsExpiry(st) {
+      return st === 'accepted_risk' || st === 'under_investigation' || (st === 'not_affected' && !!modalItem && modalItem.finding.category === 'sast');
+    }
     function syncModalFields() {
       const st = document.getElementById('m-status').value;
       document.getElementById('m-just-wrap').style.display = st === 'not_affected' ? '' : 'none';
-      document.getElementById('m-exp-wrap').style.display = (st === 'accepted_risk' || st === 'under_investigation') ? '' : 'none';
+      document.getElementById('m-exp-wrap').style.display = needsExpiry(st) ? '' : 'none';
     }
     function openModal(fp) {
       modalItem = REPORT.items.find(x => x.finding.fingerprint === fp);
       if (!modalItem) return;
       const f = modalItem.finding, d = modalItem.decision;
       document.getElementById('m-title').textContent = d ? `Edit decision · ${f.rule_id}` : `Set decision · ${f.rule_id}`;
-      document.getElementById('m-sub').textContent = `${f.fingerprint} · ${f.target}${f.package?' ('+f.package+')':''}`;
+      document.getElementById('m-sub').textContent = `${f.fingerprint} · ${f.location}${f.package?' ('+f.package+')':''}`;
       setSelectValue('m-status', d ? d.status : 'not_affected');
       setSelectValue('m-just', (d && d.justification) || 'vulnerable_code_not_in_execute_path');
       document.getElementById('m-exp').value = (d && d.expires_on && d.expires_on >= REPORT.as_of) ? d.expires_on : plusDaysIso(REPORT.as_of, 30);
@@ -709,12 +719,12 @@ _DEMO_TEMPLATE = """<!doctype html>
       const exp = document.getElementById('m-exp').value;
       const err = document.getElementById('m-err');
       if (!reason) { err.textContent = 'Please enter a short reason for Git audit trail.'; err.style.display = 'block'; return; }
-      if ((st === 'accepted_risk' || st === 'under_investigation') && !exp) { err.textContent = `${st} requires a review deadline date.`; err.style.display = 'block'; return; }
+      if (needsExpiry(st) && !exp) { err.textContent = `${st} requires a review deadline date.`; err.style.display = 'block'; return; }
       decisionsMap[modalItem.finding.fingerprint] = {
         fingerprint: modalItem.finding.fingerprint, status: st, rule_id: modalItem.finding.rule_id,
-        target: modalItem.finding.target, package: modalItem.finding.package || '',
+        target: modalItem.finding.location, package: modalItem.finding.package || '',
         justification: st === 'not_affected' ? document.getElementById('m-just').value : '',
-        expires_on: (st === 'accepted_risk' || st === 'under_investigation') ? exp : null,
+        expires_on: needsExpiry(st) ? exp : null,
         reason, owner: document.getElementById('m-owner').value.trim(), decided_at: `${REPORT.as_of}T16:00:00Z`,
       };
       closeModal(); recomputeAndRender();
@@ -741,7 +751,7 @@ _DEMO_TEMPLATE = """<!doctype html>
         '',
         '| Outcome | Severity | Advisory / Rule | File & Package | Fingerprint | Decision / Context |',
         '|---|---|---|---|---|---|',
-        ...REPORT.items.map(it => `| **${mdCell(it.outcome)}** | ${mdCell(it.finding.severity)} | ${code(it.finding.rule_id)} | ${code(it.finding.target)}${it.finding.package ? ` (${code(it.finding.package)})` : ''} | ${code(it.finding.fingerprint)} | ${mdCell(it.note)} |`),
+        ...REPORT.items.map(it => `| **${mdCell(it.outcome)}** | ${mdCell(it.finding.severity)} | ${code(it.finding.rule_id)} | ${code(it.finding.location)}${it.finding.package ? ` (${code(it.finding.package)})` : ''} | ${code(it.finding.fingerprint)} | ${mdCell(it.note)} |`),
         '',
       ];
       const blob = new Blob([lines.join('\\n')], { type: 'text/markdown;charset=utf-8' });
@@ -784,7 +794,8 @@ _DEMO_TEMPLATE = """<!doctype html>
 
 def render_demo_html(data: dict) -> str:
     data_js = _safe_json_for_script(data)
-    return re.sub(r"__DATA_JS__", lambda _: data_js, _DEMO_TEMPLATE)
+    values = {"__DATA_JS__": data_js, "__VERSION__": data["version"]}
+    return re.sub(r"__(?:DATA_JS|VERSION)__", lambda m: values[m.group(0)], _DEMO_TEMPLATE)
 
 
 if __name__ == "__main__":
