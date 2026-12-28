@@ -7,6 +7,7 @@ Design rules:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -18,6 +19,7 @@ import yaml
 
 from vexgate.config import PolicyConfig, load_policy_config
 from vexgate.models import (
+    Coverage,
     Decision,
     DecisionStatus,
     Finding,
@@ -33,6 +35,10 @@ LAST_SCAN_FILE = "last_scan.json"
 GITIGNORE_FILE = ".gitignore"
 
 _FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,80}$")
+# 0.1.0 fingerprints could be shared by different findings, so nothing recorded under them is trusted.
+LEGACY_FINGERPRINT_PREFIX = "vg1_"
+# How a leaked secret was recognised. Only these are known to be real credentials (see `is_tracked_secret`).
+SECRET_IDENTITIES = ("value", "line")
 MAX_REASON_LEN = 2000
 MAX_OWNER_LEN = 120
 _ALLOWED_DECISIONS_ROOT_KEYS = {"schema_version", "decisions"}
@@ -161,9 +167,84 @@ def validate_fingerprint(fp: Any) -> str:
     cleaned = fp.strip()
     if not _FINGERPRINT_RE.match(cleaned):
         raise ValueError(
-            f"Invalid fingerprint '{cleaned}'. Expected 4-80 alphanumeric/underscore/dash characters (e.g. vg1_a1b2c3d4e5f6)."
+            f"Invalid fingerprint '{cleaned}'. Expected 4-80 alphanumeric/underscore/dash characters (e.g. vg2_a1b2c3d4e5f60718)."
         )
     return cleaned
+
+
+def is_legacy_fingerprint(fp: str) -> bool:
+    return fp.startswith(LEGACY_FINGERPRINT_PREFIX)
+
+
+def usable_records(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """State records by key, without entries written by the unsound 0.1.0 fingerprint scheme."""
+    return {
+        str(k): rec
+        for k, rec in (state.get("findings") or {}).items()
+        if isinstance(rec, dict) and not is_legacy_fingerprint(str(k))
+    }
+
+
+@dataclass
+class History:
+    """Which state record, if any, tells the past of each current finding."""
+    by_fingerprint: dict[str, dict[str, Any]]  # finding fingerprint -> record
+    uncertain: set[str]                        # matched, but it may be a different secret
+    used: set[str]                             # record keys that are accounted for
+
+
+def match_history(findings: list[Finding], known: dict[str, dict[str, Any]]) -> History:
+    """Pair findings with state records.
+
+    An exact fingerprint always wins. What is left may still be the same finding after an edit, which is
+    accepted only for the same function signature or named resource (`track_id`). Position in the file is
+    never used: it would hand one finding's history to another.
+    """
+    out = History({}, set(), set())
+    present = {f.fingerprint for f in findings}
+    for f in findings:
+        if f.fingerprint in known:
+            out.by_fingerprint[f.fingerprint] = known[f.fingerprint]
+            out.used.add(f.fingerprint)
+    for f in findings:
+        for alt in f.alt_fingerprints:  # recorded under its GHSA ID before any scan revealed the CVE
+            if alt in known and alt not in out.used and alt not in present:
+                out.by_fingerprint.setdefault(f.fingerprint, known[alt])
+                out.used.add(alt)
+
+    edited: dict[str, list[str]] = {}
+    for key in sorted(known, key=lambda k: (known[k].get("status") == "fixed", k)):
+        track = str(known[key].get("track_id") or "")
+        if track and key not in out.used:
+            edited.setdefault(track, []).append(key)
+    for f in findings:
+        if f.fingerprint in out.by_fingerprint or not f.track_id:
+            continue
+        masked = f.identity == "line"
+        for key in edited.get(f.track_id, []):
+            # A masked secret on a new line may have moved or been replaced; never call that a regression.
+            if key in out.used or (masked and known[key].get("status") == "fixed"):
+                continue
+            out.by_fingerprint[f.fingerprint] = known[key]
+            out.used.add(key)
+            if masked:
+                out.uncertain.add(f.fingerprint)
+            break
+    return out
+
+
+def was_covered(rec: dict[str, Any], coverage: list[Coverage] | None, scanners: set[str]) -> bool:
+    if coverage is not None:
+        return any(c.covers(rec) for c in coverage)
+    return rec.get("scanner", "") in scanners
+
+
+def is_tracked_secret(rec: dict[str, Any]) -> bool:
+    """A leaked credential stays live after its line is deleted, so it needs a human to close it."""
+    return rec.get("category") == FindingCategory.SECRET.value and rec.get("identity") in SECRET_IDENTITIES
+
+
+CLOSES_SECRET = (DecisionStatus.ROTATED, DecisionStatus.NOT_AFFECTED, DecisionStatus.FIXED)
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -242,6 +323,18 @@ def validate_decision(
     else:
         exp_date = None
 
+    if (
+        decision.status == DecisionStatus.NOT_AFFECTED
+        and decision.category == FindingCategory.SAST.value
+        and exp_date is None
+    ):
+        raise ValueError(
+            f"not_affected decision for code finding {decision.fingerprint} requires an expires_on date (YYYY-MM-DD): "
+            "a change in a calling function or another file can make approved code unsafe without vexgate noticing."
+        )
+    if decision.status == DecisionStatus.ROTATED and decision.category not in ("", FindingCategory.SECRET.value):
+        raise ValueError(f"Status 'rotated' only applies to secrets, but {decision.fingerprint} is a {decision.category} finding.")
+
     if decision.status == DecisionStatus.NOT_AFFECTED and decision.justification:
         if decision.justification not in OPENVEX_JUSTIFICATIONS:
             raise ValueError(
@@ -314,12 +407,12 @@ class DecisionStore:
         out: dict[str, Severity] = {}
         if self.state_path.exists():
             # Fail closed on corrupt state.json rather than silently skipping severity-based TTL enforcement
-            st = self.load_state()
-            for fp, rec in (st.get("findings") or {}).items():
-                if isinstance(rec, dict) and rec.get("severity"):
-                    out[str(fp)] = Severity.parse(rec.get("severity"))
+            for fp, rec in usable_records(self.load_state()).items():
+                if rec.get("severity"):
+                    out[fp] = Severity.parse(rec.get("severity"))
         for f in extra_findings or []:
-            out[f.fingerprint] = f.severity
+            for fp in (f.fingerprint, *f.alt_fingerprints):
+                out[fp] = f.severity
         return out
 
     def _parse_decisions_file(
@@ -527,69 +620,72 @@ class DecisionStore:
         *,
         active_scanners: set[str] | None = None,
         prune_missing_scanners: bool = False,
+        coverage: list[Coverage] | None = None,
+        decisions: dict[str, Decision] | None = None,
     ) -> dict[str, Any]:
-        """Update state.json from a scan with per-scanner fixed scoping, regression lock, and no-op write guard."""
+        """Update state.json from a scan with scoped fix detection, regression lock, and no-op write guard.
+
+        `coverage` limits "fixed" to what the scans looked at; `active_scanners` is the coarser,
+        name-only fallback. `decisions` lets rotated secrets be closed and approvals be remembered.
+        """
         ts = timestamp or utc_now_iso()
         state = self.load_state()
-        old_known: dict[str, dict[str, Any]] = dict(state.get("findings") or {})
-        before_snap = self._semantic_state_snapshot(old_known)
-
-        known: dict[str, dict[str, Any]] = {fp: dict(rec) for fp, rec in old_known.items()}
+        decs = decisions or {}
+        before_snap = self._semantic_state_snapshot(dict(state.get("findings") or {}))
+        known: dict[str, dict[str, Any]] = {fp: dict(rec) for fp, rec in usable_records(state).items()}
         scanners_ran = set(active_scanners or set()) | {f.scanner for f in findings}
-        seen_fps: set[str] = set()
+        history = match_history(findings, known)
+        current: dict[str, dict[str, Any]] = {}
 
         for f in findings:
-            seen_fps.add(f.fingerprint)
-            prev = known.get(f.fingerprint)
+            prev = history.by_fingerprint.get(f.fingerprint)
+            old_fp = str((prev or {}).get("fingerprint") or "")
+            details = {
+                "fingerprint": f.fingerprint,
+                "track_id": f.track_id,
+                "rule_id": f.rule_id,
+                "title": f.title,
+                "severity": f.severity.value,
+                "scanner": f.scanner,
+                "category": f.category.value,
+                "artifact": f.artifact,
+                "target": f.target,
+                "package": f.package,
+                "installed_version": f.installed_version,
+                "fixed_version": f.fixed_version,
+                "purl": f.purl,
+                "help_uri": f.help_uri,
+                "identity": f.identity,
+                "aliases": sorted({*f.aliases, *((prev or {}).get("aliases") or [])} - {f.rule_id}),
+            }
+            if f.fingerprint in decs:
+                details["reviewed_fingerprint"] = f.fingerprint
+            elif old_fp != f.fingerprint and old_fp in decs:
+                details["reviewed_fingerprint"] = old_fp
             if prev is None:
-                known[f.fingerprint] = {
-                    "fingerprint": f.fingerprint,
-                    "rule_id": f.rule_id,
-                    "title": f.title,
-                    "severity": f.severity.value,
-                    "scanner": f.scanner,
-                    "category": f.category.value,
-                    "target": f.target,
-                    "package": f.package,
-                    "installed_version": f.installed_version,
-                    "fixed_version": f.fixed_version,
-                    "purl": f.purl,
-                    "help_uri": f.help_uri,
-                    "status": "active",
-                    "first_seen": ts,
-                    "last_seen": ts,
-                    "fixed_at": None,
-                }
+                current[f.fingerprint] = {**details, "status": "active", "first_seen": ts, "last_seen": ts, "fixed_at": None}
             else:
-                prev_status = prev.get("status")
                 # Preserve regression lock if previously fixed or already regressed!
-                new_status = "regressed" if prev_status in ("fixed", "regressed") else "active"
-                prev.update({
-                    "rule_id": f.rule_id,
-                    "title": f.title,
-                    "severity": f.severity.value,
-                    "scanner": f.scanner,
-                    "category": f.category.value,
-                    "target": f.target,
-                    "package": f.package,
-                    "installed_version": f.installed_version,
-                    "fixed_version": f.fixed_version,
-                    "purl": f.purl,
-                    "help_uri": f.help_uri,
-                    "status": new_status,
-                    "last_seen": ts,
-                })
-                if prev_status == "fixed":
-                    prev["regressed_at"] = ts
+                new_status = "regressed" if prev.get("status") in ("fixed", "regressed") else "active"
+                current[f.fingerprint] = {**prev, **details, "status": new_status, "last_seen": ts}
+                if prev.get("status") == "fixed":
+                    current[f.fingerprint]["regressed_at"] = ts
 
-        # Only transition previously active/regressed findings to `fixed` if their scanner actually ran
-        for fp, rec in known.items():
-            if fp not in seen_fps and rec.get("status") in ("active", "regressed"):
-                rec_scanner = rec.get("scanner", "")
-                if prune_missing_scanners or (rec_scanner in scanners_ran):
-                    rec["status"] = "fixed"
-                    rec["fixed_at"] = ts
-                    rec.pop("regressed_at", None)
+        # A finding is only `fixed` if something that would have reported it ran and did not.
+        for key, rec in known.items():
+            if key in history.used:
+                continue
+            current[key] = rec
+            if rec.get("status") not in ("active", "regressed"):
+                continue
+            if not (prune_missing_scanners or was_covered(rec, coverage, scanners_ran)):
+                continue
+            if is_tracked_secret(rec) and (key not in decs or decs[key].status not in CLOSES_SECRET):
+                continue
+            rec["status"] = "fixed"
+            rec["fixed_at"] = ts
+            rec.pop("regressed_at", None)
+        known = current
 
         after_snap = self._semantic_state_snapshot(known)
         if before_snap == after_snap and self.state_path.exists():
@@ -620,9 +716,9 @@ class DecisionStore:
         sev_map: dict[str, Severity] = {}
         try:
             state = self.load_state()
-            for fp, rec in (state.get("findings") or {}).items():
-                if isinstance(rec, dict) and rec.get("severity"):
-                    sev_map[str(fp)] = Severity.parse(rec.get("severity"))
+            for fp, rec in usable_records(state).items():
+                if rec.get("severity"):
+                    sev_map[fp] = Severity.parse(rec.get("severity"))
         except Exception as exc:
             errors.append(str(exc))
 
@@ -638,19 +734,33 @@ class DecisionStore:
         except Exception as exc:
             errors.append(str(exc))
 
-        known = state.get("findings") or {}
+        known = usable_records(state)
+        reviewed = {str(r["reviewed_fingerprint"]) for r in known.values() if r.get("reviewed_fingerprint")}
+        legacy = [fp for fp in decisions if is_legacy_fingerprint(fp)]
+        if legacy or len(usable_records(state)) != len(state.get("findings") or {}):
+            warnings.append(
+                f"{len(legacy)} decision(s) and {len(state.get('findings') or {}) - len(usable_records(state))} state record(s) use "
+                "vg1_ fingerprints from vexgate 0.1.0. Those could match more than one finding, so they are ignored: "
+                "review the findings again, re-run `vexgate baseline`, then delete the vg1_ entries."
+            )
         for fp, dec in sorted(decisions.items()):
+            if is_legacy_fingerprint(fp):
+                continue
+            if not dec.rule_id or not dec.target:
+                warnings.append(f"Decision {fp} does not name its rule_id and target, so a reviewer cannot tell what it approves.")
             if dec.expires_on:
                 exp = parse_iso_date(dec.expires_on)
                 if exp and exp < today:
                     warnings.append(f"Decision {fp} ({dec.rule_id or dec.status.value}) expired on {dec.expires_on}.")
-            if known and fp not in known:
+            if fp in reviewed and fp not in known:
+                warnings.append(f"Decision {fp} ({dec.rule_id or 'unknown'}) no longer applies: the approved code changed.")
+            elif known and fp not in known:
                 warnings.append(f"Decision {fp} ({dec.rule_id or 'unknown'}) is not present in state.json (orphan candidate).")
 
         return {
             "valid": len(errors) == 0,
             "decisions_count": len(decisions),
-            "state_findings_count": len(known),
+            "state_findings_count": len(usable_records(state)),
             "errors": errors,
             "warnings": warnings,
         }
@@ -666,7 +776,8 @@ class DecisionStore:
         today = as_of or utc_today()
         cutoff = today - timedelta(days=older_than_days)
         decisions = self.load_decisions(as_of=as_of)
-        known = (self.load_state().get("findings") or {})
+        known = usable_records(self.load_state())
+        reviewed = {str(r["reviewed_fingerprint"]): r for r in known.values() if r.get("reviewed_fingerprint")}
         if not known:
             raise ValueError(
                 f"Cannot prune decisions: {self.state_path} has no baseline findings. "
@@ -677,6 +788,18 @@ class DecisionStore:
         kept: dict[str, Decision] = {}
         for fp, dec in sorted(decisions.items()):
             rec = known.get(fp)
+            if is_legacy_fingerprint(fp):
+                candidates.append({
+                    "fingerprint": fp,
+                    "rule_id": dec.rule_id,
+                    "status": dec.status.value,
+                    "reason": "vexgate 0.1.0 fingerprint, no longer matches anything",
+                })
+                continue
+            if rec is None and fp in reviewed and str(reviewed[fp].get("fingerprint")) not in decisions:
+                # Still proof that this code was approved in an earlier form and needs another look.
+                kept[fp] = dec
+                continue
             if rec is None:
                 candidates.append({
                     "fingerprint": fp,
@@ -715,9 +838,19 @@ class DecisionStore:
 
     # --- Local Scan Cache (last_scan.json — gitignored) ---
 
-    def save_last_scan(self, findings: list[Finding]) -> None:
+    def alias_map(self) -> dict[tuple[str, str], str]:
+        """`(GHSA id, package) -> CVE` pairs learned from earlier scans, where the CVE is unambiguous."""
+        found: dict[tuple[str, str], set[str]] = {}
+        for rec in usable_records(self.load_state()).values():
+            if str(rec.get("rule_id") or "").upper().startswith("CVE-"):
+                for alias in rec.get("aliases") or []:
+                    found.setdefault((str(alias).upper(), str(rec.get("package") or "")), set()).add(str(rec["rule_id"]))
+        return {key: next(iter(cves)) for key, cves in found.items() if len(cves) == 1}
+
+    def save_last_scan(self, findings: list[Finding], coverage: list[Coverage] | None = None) -> None:
         payload = {
             "saved_at": utc_now_iso(),
+            "coverage": None if coverage is None else [c.to_dict() for c in coverage],
             "findings": [f.to_dict() for f in findings],
         }
         _atomic_write_text(self.last_scan_path, json.dumps(payload, indent=2) + "\n")
@@ -732,6 +865,8 @@ class DecisionStore:
         for d in raw.get("findings") or []:
             if not isinstance(d, dict) or not d.get("fingerprint") or not d.get("rule_id"):
                 continue
+            if is_legacy_fingerprint(str(d["fingerprint"])):
+                raise ValueError(f"{self.last_scan_path} was saved by vexgate 0.1.0. Pass the scan files again.")
             out.append(
                 Finding(
                     fingerprint=str(d["fingerprint"]),
@@ -748,6 +883,18 @@ class DecisionStore:
                     line=d.get("line") if isinstance(d.get("line"), int) else None,
                     message=str(d.get("message", "")),
                     help_uri=str(d.get("help_uri", "")),
+                    artifact=str(d.get("artifact", "")),
+                    aliases=tuple(str(x) for x in d.get("aliases") or []),
+                    alt_fingerprints=tuple(str(x) for x in d.get("alt_fingerprints") or []),
+                    track_id=str(d.get("track_id", "")),
+                    identity=str(d.get("identity", "")),
                 )
             )
         return out
+
+    def load_last_coverage(self) -> list[Coverage] | None:
+        if not self.last_scan_path.exists():
+            return None
+        raw = json.loads(self.last_scan_path.read_text(encoding="utf-8"))
+        cover = raw.get("coverage") if isinstance(raw, dict) else None
+        return [Coverage.from_dict(c) for c in cover if isinstance(c, dict)] if isinstance(cover, list) else None

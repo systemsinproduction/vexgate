@@ -17,6 +17,7 @@ CONFIG_FILE = "config.yaml"
 _ALLOWED_CONFIG_KEYS = {
     "schema_version",
     "fail_on",
+    "block_unknown_severity",
     "warn_expiring_days",
     "require_owner",
     "max_expiry_days",
@@ -30,6 +31,7 @@ _VALID_MAX_EXPIRY_SEVS = {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
 class PolicyConfig:
     """Repository-level policy guardrails for vexgate."""
     fail_on: Severity = Severity.HIGH
+    block_unknown_severity: bool = True
     warn_expiring_days: int = 7
     require_owner: bool = False
     max_expiry_days: dict[str, int] = field(default_factory=dict)
@@ -40,6 +42,7 @@ class PolicyConfig:
         return {
             "schema_version": 1,
             "fail_on": self.fail_on.value,
+            "block_unknown_severity": self.block_unknown_severity,
             "warn_expiring_days": self.warn_expiring_days,
             "require_owner": self.require_owner,
             "max_expiry_days": dict(self.max_expiry_days),
@@ -76,6 +79,10 @@ def load_policy_config(vexgate_dir: Path) -> PolicyConfig:
         if not isinstance(loaded["fail_on"], str):
             raise ValueError(f"Invalid fail_on '{loaded['fail_on']}' in {path}: expected string.")
         fail_on = Severity.parse_threshold(loaded["fail_on"])
+
+    block_unknown = loaded.get("block_unknown_severity", True)
+    if not isinstance(block_unknown, bool):
+        raise ValueError(f"Invalid block_unknown_severity '{block_unknown}' in {path}: expected boolean.")
 
     warn_days = loaded.get("warn_expiring_days", 7)
     if isinstance(warn_days, bool) or not isinstance(warn_days, int) or warn_days < 0 or warn_days > 3650:
@@ -125,6 +132,7 @@ def load_policy_config(vexgate_dir: Path) -> PolicyConfig:
 
     return PolicyConfig(
         fail_on=fail_on,
+        block_unknown_severity=block_unknown,
         warn_expiring_days=warn_days,
         require_owner=req_owner,
         max_expiry_days=max_expiry,

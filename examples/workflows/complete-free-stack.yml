@@ -3,7 +3,10 @@
 # Copy into `.github/workflows/security-gate.yml` in any private or public repo.
 # - 100% free for GitHub Organizations (uses MIT gitleaks container, not paid gitleaks-action).
 # - Fails closed if any scanner fails to emit its output file.
-# - Automatically keeps `.vexgate/state.json` synced on `main` so REGRESSED detection works out of the box.
+# - Keeps scan memory (`state.json`) on its own `vexgate-state` branch, written only by pushes to `main`.
+#   That works with branch protection on `main`, and a pull request cannot edit the memory it is judged by.
+#
+# `.vexgate/decisions.yaml` and `.vexgate/config.yaml` stay on `main` and are reviewed like any other code.
 
 name: Security Regression Gate
 
@@ -64,9 +67,27 @@ jobs:
           cp "$RUNNER_TEMP/gitleaks.sarif" gitleaks.sarif
           test -s gitleaks.sarif
 
+      # The gate must use memory written by `main`, never a state.json supplied by the pull request.
+      - name: Load scan memory from the vexgate-state branch
+        run: |
+          set -euo pipefail
+          mkdir -p .vexgate
+          rm -f .vexgate/state.json
+          rc=0
+          git ls-remote --exit-code origin refs/heads/vexgate-state >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git fetch --quiet --no-tags --depth=1 origin refs/heads/vexgate-state
+            git show FETCH_HEAD:state.json > .vexgate/state.json
+          elif [ "$rc" -eq 2 ]; then
+            echo "::notice::No vexgate-state branch yet. It is created by the first push to main."
+          else
+            echo "::error::Could not read the vexgate-state branch (git ls-remote exit $rc)." >&2
+            exit 1
+          fi
+
       # 4. Unified Git-native decision memory, regression gate & sticky PR comment
       - name: Run vexgate Security Gate
-        uses: systemsinproduction/vexgate@v0.1.0
+        uses: systemsinproduction/vexgate@v0.2.0
         with:
           scans: |
             trivy.json
@@ -85,10 +106,13 @@ jobs:
           path: vexgate-report.html
           retention-days: 14
 
-  # Sync `.vexgate/state.json` on pushes to `main` across ALL 3 scanners so resolved findings lock against regression
+  # Record what `main` looks like across ALL 3 scanners, so resolved findings lock against regression.
+  # This must not depend on the gate passing: a repo with open findings needs its memory just as much.
   sync-state-on-main:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [ security-gate ]
+    concurrency:
+      group: vexgate-state
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -125,23 +149,49 @@ jobs:
           cp "$RUNNER_TEMP/gitleaks.sarif" gitleaks.sarif
           test -s gitleaks.sarif
 
+      # The gate must use memory written by `main`, never a state.json supplied by the pull request.
+      - name: Load scan memory from the vexgate-state branch
+        run: |
+          set -euo pipefail
+          mkdir -p .vexgate
+          rm -f .vexgate/state.json
+          rc=0
+          git ls-remote --exit-code origin refs/heads/vexgate-state >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git fetch --quiet --no-tags --depth=1 origin refs/heads/vexgate-state
+            git show FETCH_HEAD:state.json > .vexgate/state.json
+          elif [ "$rc" -eq 2 ]; then
+            echo "::notice::No vexgate-state branch yet. It is created by the first push to main."
+          else
+            echo "::error::Could not read the vexgate-state branch (git ls-remote exit $rc)." >&2
+            exit 1
+          fi
+
       - name: Update .vexgate/state.json (deterministic no-op if unchanged)
-        uses: systemsinproduction/vexgate@v0.1.0
+        uses: systemsinproduction/vexgate@v0.2.0
         with:
           scans: |
             trivy.json
             semgrep.sarif
             gitleaks.sarif
-          allow-existing-open: "true"
           update-state: "true"
+          fail-build: "false" # Open findings must not stop the memory from being saved
 
-      - name: Commit updated .vexgate/state.json if changed or newly created
+      - name: Save scan memory to the vexgate-state branch if it changed
         run: |
           set -euo pipefail
-          if [ -n "$(git status --porcelain .vexgate/state.json)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .vexgate/state.json
-            git commit -m "chore(vexgate): update scan baseline state [skip ci]"
-            git push
+          test -s .vexgate/state.json
+          parent=$(git ls-remote origin refs/heads/vexgate-state | cut -f1)
+          blob=$(git hash-object -w .vexgate/state.json)
+          if [ -n "$parent" ]; then
+            git fetch --quiet --no-tags --depth=1 origin refs/heads/vexgate-state
+            if [ "$(git rev-parse "$parent:state.json")" = "$blob" ]; then
+              echo "Scan memory unchanged."
+              exit 0
+            fi
           fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tree=$(printf '100644 blob %s\tstate.json\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "chore(vexgate): update scan memory for ${GITHUB_SHA}")
+          git push origin "$commit:refs/heads/vexgate-state"

@@ -13,22 +13,16 @@ import uuid
 
 from vexgate import __version__
 from vexgate.models import Decision, DecisionStatus, Finding
-from vexgate.openvex import _is_vuln_decision
-from vexgate.store import (
-    _atomic_write_text,
-    format_rfc3339,
-    parse_iso_date,
-    parse_iso_timestamp,
-    utc_now_iso,
-    utc_today,
-)
+from vexgate.openvex import vex_entries
+from vexgate.store import _atomic_write_text, utc_now_iso
 
 _OPENVEX_TO_CDX_JUSTIFICATION = {
     "component_not_present": "code_not_present",
     "vulnerable_code_not_present": "code_not_present",
     "vulnerable_code_not_in_execute_path": "code_not_reachable",
-    "vulnerable_code_cannot_be_controlled_by_adversary": "protected_by_compiler",
     "inline_mitigations_already_exist": "protected_at_runtime",
+    # vulnerable_code_cannot_be_controlled_by_adversary has no CycloneDX equivalent. It is kept in
+    # `detail`; protected_by_compiler (used before) means a compiler flag prevents the exploit.
 }
 
 
@@ -42,83 +36,40 @@ def build_cyclonedx_vex(
     include_all: bool = False,
     last_scan: list[Finding] | None = None,
     as_of: date | None = None,
+    scope: str | None = None,
+    notes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Convert vexgate human decisions into a deduplicated CycloneDX 1.5 VEX JSON document."""
     now = utc_now_iso()
-    today = as_of or utc_today()
-    known: dict[str, dict[str, Any]] = state.get("findings") or {}
-    last_by_fp = {f.fingerprint: f for f in (last_scan or [])}
-
-    dedup: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
-
-    for fp in sorted(decisions.keys()):
-        dec = decisions[fp]
-        rec = known.get(fp, {})
-        lf = last_by_fp.get(fp)
-
-        if not include_all and not _is_vuln_decision(dec, rec, lf):
-            continue
-
-        # Exclude expired not_affected decisions so stale suppressions are never attested in VEX
-        if dec.status == DecisionStatus.NOT_AFFECTED and dec.expires_on:
-            exp = parse_iso_date(dec.expires_on)
-            if exp is not None and exp < today:
-                continue
-
-        rule_id = dec.rule_id or rec.get("rule_id") or (lf.rule_id if lf else fp)
-        purl = rec.get("purl") or (lf.purl if lf else "")
-        affects_ref = purl or product_id or "pkg:generic/application"
-        ts = format_rfc3339(dec.decided_at, fallback=now)
-
+    vulnerabilities: list[dict[str, Any]] = []
+    for entry in vex_entries(
+        decisions, state, include_all=include_all, last_scan=last_scan, as_of=as_of, scope=scope, notes=notes
+    ):
+        dec = entry.decision
+        due = f" (review due {dec.expires_on})" if dec.expires_on else ""
         if dec.status == DecisionStatus.NOT_AFFECTED:
-            cdx_just = _OPENVEX_TO_CDX_JUSTIFICATION.get(dec.justification, "code_not_reachable")
-            analysis: dict[str, Any] = {
-                "state": "not_affected",
-                "justification": cdx_just,
-                "detail": dec.reason,
-                "firstIssued": ts,
-                "lastUpdated": ts,
-            }
+            analysis: dict[str, Any] = {"state": "not_affected", "detail": dec.reason}
+            cdx_just = _OPENVEX_TO_CDX_JUSTIFICATION.get(dec.justification)
+            if cdx_just:
+                analysis["justification"] = cdx_just
+            elif dec.justification:
+                analysis["detail"] = f"{dec.justification}: {dec.reason}"
         elif dec.status == DecisionStatus.ACCEPTED_RISK:
-            exp = f" (review due {dec.expires_on})" if dec.expires_on else ""
             analysis = {
                 "state": "exploitable",
                 "response": ["will_not_fix"],
-                "detail": f"Risk accepted{exp}: {dec.reason}",
-                "firstIssued": ts,
-                "lastUpdated": ts,
+                "detail": f"Risk accepted{due}: {dec.reason}",
             }
         elif dec.status == DecisionStatus.UNDER_INVESTIGATION:
-            exp = f" (review due {dec.expires_on})" if dec.expires_on else ""
-            analysis = {
-                "state": "in_triage",
-                "detail": f"{dec.reason}{exp}",
-                "firstIssued": ts,
-                "lastUpdated": ts,
-            }
+            analysis = {"state": "in_triage", "detail": f"{dec.reason}{due}"}
         else:
-            analysis = {
-                "state": "resolved",
-                "detail": dec.reason,
-                "firstIssued": ts,
-                "lastUpdated": ts,
-            }
-
-        entry: dict[str, Any] = {
-            "id": rule_id,
+            analysis = {"state": "resolved", "detail": dec.reason}
+        analysis.update(firstIssued=entry.timestamp, lastUpdated=entry.timestamp)
+        vulnerabilities.append({
+            "id": entry.rule_id,
             "analysis": analysis,
-            "affects": [{"ref": affects_ref}],
-        }
-
-        key = (rule_id.upper(), affects_ref)
-        prev = dedup.get(key)
-        if prev is None:
-            dedup[key] = (ts, entry)
-        else:
-            prev_dt, _ = parse_iso_timestamp(prev[0])
-            cur_dt, _ = parse_iso_timestamp(ts)
-            if cur_dt is not None and (prev_dt is None or cur_dt >= prev_dt):
-                dedup[key] = (ts, entry)
+            "affects": [{"ref": entry.purl or product_id or "pkg:generic/application"}],
+        })
 
     serial = doc_id if (doc_id and doc_id.startswith("urn:uuid:")) else f"urn:uuid:{uuid.uuid4()}"
     doc: dict[str, Any] = {
@@ -139,7 +90,7 @@ def build_cyclonedx_vex(
             },
             "authors": [{"name": author}],
         },
-        "vulnerabilities": [dedup[k][1] for k in sorted(dedup.keys())],
+        "vulnerabilities": vulnerabilities,
     }
     if product_id:
         doc["metadata"]["component"] = {

@@ -29,7 +29,7 @@ import yaml
 
 from vexgate.cyclonedx import build_cyclonedx_vex
 from vexgate.engine import evaluate_gate, render_markdown
-from vexgate.models import Decision, DecisionStatus, Finding, Severity
+from vexgate.models import Coverage, Decision, DecisionStatus, Finding, Severity
 from vexgate.openvex import build_openvex
 from vexgate.store import DecisionStore
 from vexgate.ui_assets import render_html
@@ -84,6 +84,7 @@ def create_ui_server(
     allow_existing_open: bool = False,
     as_of: date | None = None,
     warn_expiring_days: int = 7,
+    coverage: list[Coverage] | None = None,
     host: str = "127.0.0.1",
     port: int = 8787,
     allow_remote: bool = False,
@@ -105,8 +106,6 @@ def create_ui_server(
     token = csrf_token or secrets.token_urlsafe(32)
     label = (repo_label or str(Path(store.root).resolve().name)).strip() or "workspace"
     write_lock = threading.Lock()
-    findings_by_fp = {f.fingerprint: f for f in findings}
-    active_scanners = {f.scanner for f in findings}
 
     def _current_report():
         policy = store.load_policy()
@@ -118,7 +117,8 @@ def create_ui_server(
             allow_existing_open=allow_existing_open,
             as_of=as_of,
             warn_expiring_days=warn_expiring_days,
-            active_scanners=active_scanners,
+            coverage=coverage,
+            block_unknown_severity=policy.block_unknown_severity,
         )
 
     class Handler(BaseHTTPRequestHandler):
@@ -229,7 +229,9 @@ def create_ui_server(
             cleaned = val.strip()
             return cleaned[:max_len] if max_len is not None else cleaned
 
-        def _build_decision_from_payload(self, fp_val: Any, raw: dict[str, Any]) -> tuple[Decision, Severity | None]:
+        def _build_decision_from_payload(
+            self, fp_val: Any, raw: dict[str, Any], findings_by_fp: dict[str, Finding]
+        ) -> tuple[Decision, Severity | None]:
             if not isinstance(fp_val, str) or not fp_val.strip():
                 raise ValueError("fingerprint must be a non-empty string.")
             fp = fp_val.strip()
@@ -249,7 +251,7 @@ def create_ui_server(
             # Always prefer server-side finding metadata so client cannot spoof rule_id/target/package
             known_f = findings_by_fp.get(fp)
             rule_id = known_f.rule_id if known_f else self._opt_str(raw, "rule_id", max_len=120)
-            target = known_f.target if known_f else self._opt_str(raw, "target", max_len=240)
+            target = known_f.location if known_f else self._opt_str(raw, "target", max_len=240)
             package = known_f.package if known_f else self._opt_str(raw, "package", max_len=120)
             category = known_f.category.value if known_f else ""
             sev = known_f.severity if known_f else None
@@ -374,8 +376,10 @@ def create_ui_server(
             try:
                 with write_lock:
                     policy = store.load_policy()
+                    # The report also lists deleted secrets, which are not part of the scan itself.
+                    shown = {it.finding.fingerprint: it.finding for it in _current_report().items}
                     if path == "/api/decide":
-                        dec, sev = self._build_decision_from_payload(raw.get("fingerprint"), raw)
+                        dec, sev = self._build_decision_from_payload(raw.get("fingerprint"), raw, shown)
                         store.upsert_decision(dec, policy=policy, severity=sev, as_of=as_of)
                     else:
                         fps = raw.get("fingerprints")
@@ -386,7 +390,7 @@ def create_ui_server(
                         decs: list[Decision] = []
                         sevs: dict[str, Severity] = {}
                         for fp_val in fps:
-                            dec, sev = self._build_decision_from_payload(fp_val, raw)
+                            dec, sev = self._build_decision_from_payload(fp_val, raw, shown)
                             decs.append(dec)
                             if sev is not None:
                                 sevs[dec.fingerprint] = sev
@@ -429,6 +433,7 @@ def serve_ui(
     allow_existing_open: bool = False,
     as_of: date | None = None,
     warn_expiring_days: int = 7,
+    coverage: list[Coverage] | None = None,
     host: str = "127.0.0.1",
     port: int = 8787,
     allow_remote: bool = False,
@@ -443,6 +448,7 @@ def serve_ui(
         allow_existing_open=allow_existing_open,
         as_of=as_of,
         warn_expiring_days=warn_expiring_days,
+        coverage=coverage,
         host=host,
         port=port,
         allow_remote=allow_remote,

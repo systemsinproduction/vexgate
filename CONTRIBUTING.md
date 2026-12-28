@@ -19,7 +19,8 @@ pytest -v -W error
 |---|---|
 | `src/vexgate/models.py` | Frozen/typed data structures (`Finding`, `FindingCategory`, `Decision`, `GateReport`, `Severity`, `FindingOutcome`) |
 | `src/vexgate/config.py` | Fail-closed `.vexgate/config.yaml` policy guardrails (`require_owner`, `max_expiry_days`, `strip_path_prefixes`) |
-| `src/vexgate/parsers.py` | SARIF 2.1.0, Trivy, Grype, OSV-Scanner, `npm audit`, `pip-audit` parsers + `vg1_` fingerprinting & container normalization |
+| `src/vexgate/parsers.py` | SARIF 2.1.0, Trivy, Grype, OSV-Scanner, `npm audit`, `pip-audit` parsers + `vg2_` finding identity and scan coverage |
+| `src/vexgate/context.py` | Finds the function around a code finding (`ast` for Python, a small lexer for brace languages, whole file otherwise) |
 | `src/vexgate/store.py` | Strict read+write validation, atomic Git-tracked `.vexgate/` persistence, workspace validation, and stale decision pruning |
 | `src/vexgate/engine.py` | Fail-closed UTC regression & expiry gate state machine + sticky PR Markdown renderer |
 | `src/vexgate/openvex.py` | Spec-compliant OpenVEX v0.2.0 JSON generator (`subcomponents`, dedup, `urn:uuid:`) |
@@ -35,4 +36,5 @@ pytest -v -W error
 2. **Zero egress:** Never introduce external CDN scripts, fonts, or telemetry calls.
 3. **Never overwrite human decisions:** Automated scan commands (`baseline`, `check`) may update `state.json`, never `decisions.yaml`.
 4. **Fail closed:** Ambiguous thresholds, invalid YAML/config, expired deadlines, and reappearing fixed findings must block CI by default.
-5. **Add tests:** Include unit tests in `tests/test_vexgate.py` for every parser, gate-engine, CLI, or security change, and rebuild `docs/index.html` (`python scripts/build_demo_site.py`) if UI rendering changes.
+5. **Identity errs on the side of asking again:** If two findings could share a fingerprint, that is a security bug. Asking for one review too many is not. Add a case to `tests/test_finding_identity.py`.
+6. **Add tests:** Include unit tests in `tests/` for every parser, gate-engine, CLI, or security change, and rebuild `docs/index.html` (`python scripts/build_demo_site.py`) if UI rendering changes.

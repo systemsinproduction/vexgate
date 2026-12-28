@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any
 
+from vexgate import __version__
 from vexgate.config import PolicyConfig
 from vexgate.models import GateReport, OPENVEX_JUSTIFICATIONS
 
@@ -405,7 +406,7 @@ _HTML_TEMPLATE = """<!doctype html>
     </section>
 
     <footer>
-      <span>vexgate v0.1.0 · Apache-2.0 · Zero-Egress Git Decision Memory</span>
+      <span>vexgate v__VERSION__ · Apache-2.0 · Zero-Egress Git Decision Memory</span>
       <span id="eval-meta"></span>
     </footer>
   </main>
@@ -477,6 +478,7 @@ _HTML_TEMPLATE = """<!doctype html>
         { value: 'accepted_risk', label: 'accepted_risk', hint: 'Accept temporarily — deadline required, blocks CI when past due' },
         { value: 'under_investigation', label: 'under_investigation', hint: 'Still checking — deadline required, blocks CI when past due' },
         { value: 'fixed', label: 'fixed', hint: 'Marked resolved — blocks build as REGRESSED if scanner still sees it' },
+        { value: 'rotated', label: 'rotated', hint: 'Secrets only — the credential was revoked, so the leaked value is dead' },
       ],
       'm-just': JUSTIFICATIONS.map(j => ({ value: j, label: j, hint: JUST_HINTS[j] || '' })),
       'page-size': [
@@ -671,7 +673,7 @@ _HTML_TEMPLATE = """<!doctype html>
         const cat = it.finding.category || 'vuln';
         if (cat in catCounts) catCounts[cat]++;
         if (it.blocking && s in blkSev) blkSev[s]++;
-        const key = it.finding.package || it.finding.target || 'unknown';
+        const key = it.finding.package || it.finding.location || 'unknown';
         pkgMap.set(key, (pkgMap.get(key) || 0) + 1);
         if (it.blocking) blkPkgMap.set(key, (blkPkgMap.get(key) || 0) + 1);
       }
@@ -782,7 +784,7 @@ _HTML_TEMPLATE = """<!doctype html>
             <td><span class="pill fixed">FIXED</span></td>
             <td><span class="pill ${esc((fx.severity || 'unknown').toLowerCase())}">${esc(fx.severity)}</span></td>
             <td>${renderRuleBadge(fx.rule_id, fx.help_uri || '', fx.category || 'vuln')}<div class="note">${esc(fx.title || '')}</div></td>
-            <td><code>${esc(fx.target)}</code>${fx.package ? ` <span class="fp">(${esc(fx.package)})</span>` : ''}</td>
+            <td><code>${esc(fx.location)}</code>${fx.package ? ` <span class="fp">(${esc(fx.package)})</span>` : ''}</td>
             <td><code>${esc(fx.fingerprint)}</code></td>
           </tr>
         `).join('');
@@ -798,11 +800,11 @@ _HTML_TEMPLATE = """<!doctype html>
       else if (activeTab !== 'ALL') rows = rows.filter(x => x.outcome === activeTab);
       if (activeSeverity) rows = rows.filter(x => x.finding.severity === activeSeverity);
       if (activeCategory) rows = rows.filter(x => (x.finding.category || 'vuln') === activeCategory);
-      if (activePackage) rows = rows.filter(x => (x.finding.package || x.finding.target || 'unknown') === activePackage);
+      if (activePackage) rows = rows.filter(x => (x.finding.package || x.finding.location || 'unknown') === activePackage);
       if (q) {
         rows = rows.filter(x => {
           const f = x.finding;
-          return `${f.rule_id} ${f.title} ${f.target} ${f.package} ${f.fingerprint} ${f.severity} ${f.category} ${x.outcome} ${x.note}`.toLowerCase().includes(q);
+          return `${f.rule_id} ${f.title} ${f.location} ${f.package} ${f.fingerprint} ${f.severity} ${f.category} ${x.outcome} ${x.note}`.toLowerCase().includes(q);
         });
       }
       return rows;
@@ -873,7 +875,7 @@ _HTML_TEMPLATE = """<!doctype html>
             <td><span class="pill ${esc(it.outcome.toLowerCase())}">${esc(it.outcome)}</span>${it.blocking ? '<div class="fp" style="color:var(--accent);margin-top:3px">blocks CI</div>' : ''}${expBadge}</td>
             <td><span class="pill ${esc(f.severity.toLowerCase())}">${esc(f.severity)}</span><div class="fp" style="margin-top:3px">${esc(f.scanner)}</div></td>
             <td>${renderRuleBadge(f.rule_id, f.help_uri, f.category)}<div class="note">${esc(f.title)}</div><div class="fp">${esc(f.fingerprint)}</div></td>
-            <td><code>${esc(f.target)}${line}</code>${pkg}</td>
+            <td><code>${esc(f.location)}${line}</code>${pkg}</td>
             <td><div>${esc(it.note)}</div>${decMeta}</td>
             ${act}
           </tr>`;
@@ -903,7 +905,7 @@ _HTML_TEMPLATE = """<!doctype html>
             <div class="fcard-rule">${renderRuleBadge(f.rule_id, f.help_uri, f.category)}</div>
             <div class="note">${esc(f.title)}</div>
             <div class="fcard-meta">
-              <code>${esc(f.target)}${line}</code>
+              <code>${esc(f.location)}${line}</code>
               ${f.package ? ` · pkg <code>${esc(f.package)}</code>${f.fixed_version ? ` → fix <b>${esc(f.fixed_version)}</b>` : ''}` : ''}
             </div>
             <div class="fp">${esc(f.fingerprint)}</div>
@@ -915,10 +917,18 @@ _HTML_TEMPLATE = """<!doctype html>
       updateBulkBar();
     }
 
+    // Approving code needs a deadline: changes in other files can make it unsafe unnoticed.
+    function needsExpiry(st) {
+      if (st === 'accepted_risk' || st === 'under_investigation') return true;
+      if (st !== 'not_affected') return false;
+      const picked = modalMode === 'bulk' ? (REPORT.items || []).filter(x => selectedFps.has(x.finding.fingerprint)) : (modalItem ? [modalItem] : []);
+      return picked.some(x => x.finding.category === 'sast');
+    }
+
     function syncModalFields() {
       const st = document.getElementById('m-status').value;
       document.getElementById('m-just-wrap').style.display = st === 'not_affected' ? '' : 'none';
-      document.getElementById('m-exp-wrap').style.display = (st === 'accepted_risk' || st === 'under_investigation') ? '' : 'none';
+      document.getElementById('m-exp-wrap').style.display = needsExpiry(st) ? '' : 'none';
     }
 
     function defaultExpiryIso() {
@@ -933,7 +943,7 @@ _HTML_TEMPLATE = """<!doctype html>
       const f = modalItem.finding;
       const d = modalItem.decision;
       document.getElementById('m-title').textContent = d ? `Edit decision · ${f.rule_id}` : `Set decision · ${f.rule_id}`;
-      document.getElementById('m-sub').textContent = `${f.fingerprint} · ${f.target}${f.package ? ' (' + f.package + ')' : ''}`;
+      document.getElementById('m-sub').textContent = `${f.fingerprint} · ${f.location}${f.package ? ' (' + f.package + ')' : ''}`;
       setSelectValue('m-status', d ? d.status : 'not_affected');
       setSelectValue('m-just', (d && d.justification) || 'vulnerable_code_not_in_execute_path');
       document.getElementById('m-exp').value = (d && d.expires_on) || defaultExpiryIso();
@@ -976,7 +986,7 @@ _HTML_TEMPLATE = """<!doctype html>
       const base = {
         status: st,
         justification: st === 'not_affected' ? document.getElementById('m-just').value : '',
-        expires_on: (st === 'accepted_risk' || st === 'under_investigation') ? (document.getElementById('m-exp').value || null) : null,
+        expires_on: needsExpiry(st) ? (document.getElementById('m-exp').value || null) : null,
         reason: document.getElementById('m-reason').value.trim(),
         owner: document.getElementById('m-owner').value.trim(),
       };
@@ -992,7 +1002,7 @@ _HTML_TEMPLATE = """<!doctype html>
           ...base,
           fingerprint: modalItem.finding.fingerprint,
           rule_id: modalItem.finding.rule_id,
-          target: modalItem.finding.target,
+          target: modalItem.finding.location,
           package: modalItem.finding.package || '',
         };
       }
@@ -1029,7 +1039,7 @@ _HTML_TEMPLATE = """<!doctype html>
       errEl.style.display = 'none';
       delBtn.disabled = true;
       try {
-        const r = await fetch('/api/decide/' + encodeURIComponent(modalItem.finding.fingerprint), {
+        const r = await fetch('/api/decide/' + encodeURIComponent((modalItem.decision || modalItem.finding).fingerprint), {
           method: 'DELETE',
           headers: { 'X-Vexgate-Token': CSRF_TOKEN },
         });
@@ -1083,7 +1093,7 @@ _HTML_TEMPLATE = """<!doctype html>
         lines.push('|---|---|---|---|---|---|');
         for (const it of rows) {
           const f = it.finding;
-          const loc = code(f.target) + (f.package ? ` (${code(f.package)})` : '');
+          const loc = code(f.location) + (f.package ? ` (${code(f.package)})` : '');
           lines.push(`| **${mdCell(it.outcome)}** | ${mdCell(f.severity)} | ${code(f.rule_id)} | ${loc} | ${code(f.fingerprint)} | ${mdCell(it.note)} |`);
         }
         lines.push('');
@@ -1091,7 +1101,7 @@ _HTML_TEMPLATE = """<!doctype html>
       if (REPORT.fixed_items && REPORT.fixed_items.length) {
         lines.push(`## Resolved Since Baseline (${REPORT.fixed_items.length})`);
         for (const fx of REPORT.fixed_items) {
-          lines.push(`- ${code(fx.rule_id)} in ${code(fx.target)} (${code(fx.fingerprint)})`);
+          lines.push(`- ${code(fx.rule_id)} in ${code(fx.location)} (${code(fx.fingerprint)})`);
         }
         lines.push('');
       }
@@ -1202,7 +1212,7 @@ _HTML_TEMPLATE = """<!doctype html>
 """
 
 _PLACEHOLDER_RE = re.compile(
-    r"__(META_CSP|SCRIPT_NONCE_ATTR|MODE_JS|REPO_JS|CSRF_JS|JUSTIFICATIONS_JS|POLICY_JS|PAYLOAD_JS)__"
+    r"__(META_CSP|SCRIPT_NONCE_ATTR|MODE_JS|REPO_JS|CSRF_JS|JUSTIFICATIONS_JS|POLICY_JS|PAYLOAD_JS|VERSION)__"
 )
 
 
@@ -1225,5 +1235,6 @@ def render_html(
         "__JUSTIFICATIONS_JS__": _safe_json_for_script(list(OPENVEX_JUSTIFICATIONS)),
         "__POLICY_JS__": _safe_json_for_script(policy.to_dict() if policy else PolicyConfig().to_dict()),
         "__PAYLOAD_JS__": _safe_json_for_script(report.to_dict()),
+        "__VERSION__": __version__,
     }
     return _PLACEHOLDER_RE.sub(lambda m: replacements[m.group(0)], _HTML_TEMPLATE)
