@@ -230,8 +230,14 @@ def test_missing_or_stale_source_is_reported_and_never_matches_a_reviewed_approv
 
 def test_source_lookup_stays_inside_the_repository(repo: Repo):
     outside = write(repo.root.parent / f"{repo.root.name}-outside.py", "def f():\n    run(x, shell=True)\n")
-    (repo.root / "link.py").symlink_to(outside)
-    for uri in ("link.py", f"../{outside.name}"):
+    uris = [f"../{outside.name}"]
+    try:
+        (repo.root / "link.py").symlink_to(outside)
+        uris.insert(0, "link.py")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+    for uri in uris:
         scan = write(repo.root / "s.sarif", sarif("Semgrep", [hit(uri, 2, "    run(x, shell=True)")]))
         assert repo.load(scan).findings[0].identity == "text"
 
