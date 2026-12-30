@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -358,9 +359,11 @@ def test_many_findings_in_one_file_stay_fast(repo: Repo):
 
 
 def test_scan_spec_syntax(tmp_path: Path):
-    odd = write(tmp_path / "a::b.json", "{}")
-    assert split_scan_spec(odd) == (odd, "")
+    if os.name != "nt":  # Windows does not allow ":" in a file name
+        odd = write(tmp_path / "a::b.json", "{}")
+        assert split_scan_spec(odd) == (odd, "")
     assert split_scan_spec("npm.json::web/package-lock.json") == (Path("npm.json"), "web/package-lock.json")
+    assert split_scan_spec(r"C:\scans\npm.json::web") == (Path(r"C:\scans\npm.json"), "web")
     with pytest.raises(ValueError, match="FILE::TARGET"):
         split_scan_spec("npm.json::")
 
