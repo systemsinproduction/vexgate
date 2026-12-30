@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -230,8 +231,14 @@ def test_missing_or_stale_source_is_reported_and_never_matches_a_reviewed_approv
 
 def test_source_lookup_stays_inside_the_repository(repo: Repo):
     outside = write(repo.root.parent / f"{repo.root.name}-outside.py", "def f():\n    run(x, shell=True)\n")
-    (repo.root / "link.py").symlink_to(outside)
-    for uri in ("link.py", f"../{outside.name}"):
+    uris = [f"../{outside.name}"]
+    try:
+        (repo.root / "link.py").symlink_to(outside)
+        uris.insert(0, "link.py")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+    for uri in uris:
         scan = write(repo.root / "s.sarif", sarif("Semgrep", [hit(uri, 2, "    run(x, shell=True)")]))
         assert repo.load(scan).findings[0].identity == "text"
 
@@ -352,9 +359,11 @@ def test_many_findings_in_one_file_stay_fast(repo: Repo):
 
 
 def test_scan_spec_syntax(tmp_path: Path):
-    odd = write(tmp_path / "a::b.json", "{}")
-    assert split_scan_spec(odd) == (odd, "")
+    if os.name != "nt":  # Windows does not allow ":" in a file name
+        odd = write(tmp_path / "a::b.json", "{}")
+        assert split_scan_spec(odd) == (odd, "")
     assert split_scan_spec("npm.json::web/package-lock.json") == (Path("npm.json"), "web/package-lock.json")
+    assert split_scan_spec(r"C:\scans\npm.json::web") == (Path(r"C:\scans\npm.json"), "web")
     with pytest.raises(ValueError, match="FILE::TARGET"):
         split_scan_spec("npm.json::")
 

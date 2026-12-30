@@ -4,9 +4,9 @@
 
 Works with **Trivy**, **Grype**, **OSV-Scanner**, **`npm audit`**, **`pip-audit`**, **Semgrep**, **Gitleaks**, **Checkov**, **CodeQL**, and any **SARIF 2.1.0** scanner — with **zero server, zero database, zero telemetry/network egress, and one Python dependency (`PyYAML`)**.
 
-> **Try it in your browser (zero install, zero network calls):** [https://systemsinproduction.github.io/vexgate/](https://systemsinproduction.github.io/vexgate/) (or open [docs/index.html](docs/index.html)). Switch between **Day 1**, **Day 5**, and **Day 14**, set decisions live, and watch `.vexgate/decisions.yaml` and OpenVEX v0.2.0 JSON update in real time.
+> **Try it in your browser (zero install, zero network calls):** [https://systemsinproduction.github.io/vexgate/](https://systemsinproduction.github.io/vexgate/) (or open [docs/index.html](https://github.com/systemsinproduction/vexgate/blob/main/docs/index.html)). Switch between **Day 1**, **Day 5**, and **Day 14**, set decisions live, and watch `.vexgate/decisions.yaml` and OpenVEX v0.2.0 JSON update in real time.
 
-![vexgate Decision Desk catching a REGRESSED Critical CVE and EXPIRED acceptance](docs/assets/vexgate-desk.png)
+![vexgate Decision Desk catching a REGRESSED Critical CVE and EXPIRED acceptance](https://raw.githubusercontent.com/systemsinproduction/vexgate/main/docs/assets/vexgate-desk.png)
 
 ---
 
@@ -32,7 +32,7 @@ Free security scanners are stateless — they forget everything your team decide
 ## Key Features
 
 - **One approval covers exactly one finding.** Each category has its own identity ([details](#what-an-approval-covers)), so approving a CVE in `web/` says nothing about `admin/`, and approving one `subprocess.run(cmd, shell=True)` says nothing about the next one.
-- **Cross-scanner deduplication for vulnerabilities:** Trivy (JSON and SARIF), Grype JSON, OSV-Scanner, `npm audit`, and `pip-audit` agree on one ID per CVE, package and place. `GHSA` and `PYSEC` IDs are matched to their CVE; `npm audit` only reports `GHSA` IDs, so it needs one other scan to have seen the CVE. In nine public images, Trivy and Grype both reported 2,359 of the same vulnerabilities, and vexgate combined every pair ([benchmark](https://github.com/systemsinproduction/vexgate/blob/main/benchmarks/trivy-grype/README.md)).
+- **Cross-scanner deduplication for vulnerabilities:** Trivy (JSON and SARIF), Grype JSON, OSV-Scanner, `npm audit`, and `pip-audit` agree on one ID per CVE, package and place. `GHSA` and `PYSEC` IDs are matched to their CVE; `npm audit` only reports `GHSA` IDs, so it needs one other scan to have seen the CVE. In nine digest-pinned public images, Trivy and Grype reported 2,359 vulnerability pairs with the same CVE, package, and version, and vexgate combined every pair ([benchmark](https://github.com/systemsinproduction/vexgate/blob/main/benchmarks/trivy-grype/README.md)).
 - **Stable across routine changes:** patch releases (`2.31.0 → 2.31.1`), image tags, and unrelated edits to a file do not reopen decisions. A new major version does.
 - **Fail-closed regression & expiry gate:** Always blocks CI on **`REGRESSED`** (even if a stale pre-fix decision stayed in `decisions.yaml`) and **`EXPIRED`** (`accepted_risk`, `under_investigation`, and any approval of a code finding require `expires_on`). Warns proactively with `--warn-expiring-days 7`.
 - **Dual VEX Export + Cosign Helper:** Export **OpenVEX v0.2.0** (with `subcomponents` support for `trivy --vex`) or **CycloneDX VEX 1.5**, and generate safe digest-pinned `cosign attest` commands via `vexgate attest`.
@@ -43,7 +43,7 @@ Free security scanners are stateless — they forget everything your team decide
 ## Try it locally in 10 seconds
 
 ```bash
-pip install -e .
+pip install vexgate
 vexgate demo
 ```
 
@@ -54,7 +54,7 @@ vexgate --root .vexgate-demo ui --as-of 2026-12-14 --label demo-api-service
 # Open http://127.0.0.1:8787
 ```
 
-![vexgate Set Decision modal writing clean YAML decisions to Git](docs/assets/vexgate-triage.png)
+![vexgate Set Decision modal writing clean YAML decisions to Git](https://raw.githubusercontent.com/systemsinproduction/vexgate/main/docs/assets/vexgate-triage.png)
 
 ---
 
@@ -155,7 +155,7 @@ Because decisions live in Git, standard GitHub/GitLab branch protection prevents
 
 Enable **Require review from Code Owners** on `main`. Any PR adding an exception, relaxing policy, or editing the workflow that runs the gate then needs Security sign-off.
 
-`state.json` is different: it is written by CI, and a PR that could edit it could erase the record of a fix. The [example workflow](examples/workflows/complete-free-stack.yml) keeps it on a separate `vexgate-state` branch that only pushes to `main` update, and the gate ignores any copy in the PR. This also works when `main` only accepts pull requests. To use the same memory locally:
+`state.json` is different: it is written by CI, and a PR that could edit it could erase the record of a fix. The [example workflow](https://github.com/systemsinproduction/vexgate/blob/main/examples/workflows/complete-free-stack.yml) keeps it on a separate `vexgate-state` branch that only pushes to `main` update, and the gate ignores any copy in the PR. This also works when `main` only accepts pull requests. To use the same memory locally:
 
 ```bash
 git fetch origin vexgate-state && git show FETCH_HEAD:state.json > .vexgate/state.json
@@ -167,7 +167,7 @@ git fetch origin vexgate-state && git show FETCH_HEAD:state.json > .vexgate/stat
 
 ## Drop-In GitHub Action (Complete Free Stack)
 
-See [examples/workflows/complete-free-stack.yml](examples/workflows/complete-free-stack.yml) for a full 100%-free-for-orgs workflow combining **Trivy + Semgrep + MIT Gitleaks → `vexgate`** (including sticky PR summary comments and automatic `main` state sync), or drop `vexgate` after any scanner:
+See [examples/workflows/complete-free-stack.yml](https://github.com/systemsinproduction/vexgate/blob/main/examples/workflows/complete-free-stack.yml) for a full 100%-free-for-orgs workflow combining **Trivy + Semgrep + MIT Gitleaks → `vexgate`** (including sticky PR summary comments and automatic `main` state sync), or drop `vexgate` after any scanner:
 
 ```yaml
 - name: Run Trivy
@@ -229,8 +229,8 @@ A scan only marks findings as fixed in what it covered: a Trivy scan of one imag
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for our threat model, zero-egress CSP nonce / CSRF / DNS-rebinding protections on `vexgate ui`, and vulnerability disclosure process.
+See [SECURITY.md](https://github.com/systemsinproduction/vexgate/blob/main/SECURITY.md) for our threat model, zero-egress CSP nonce / CSRF / DNS-rebinding protections on `vexgate ui`, and vulnerability disclosure process.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](https://github.com/systemsinproduction/vexgate/blob/main/LICENSE).
